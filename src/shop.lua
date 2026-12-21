@@ -72,11 +72,9 @@ end
 
 function M.setAutoLegendary(on)
     M._legendaryOn = on
-    M._legendaryGen = (M._legendaryGen or 0) + 1
-    if not (on and M._core) then return end
-    local gen = M._legendaryGen
-    M._core.spawn(function()
-        while M._legendaryOn and M._legendaryGen == gen do
+    if not M._core then return end
+    if on then
+        M._core.schedule("shop.legendary", 4, function()
             local name = M.legendaryOnSale()
             if name and (M._legendaryWant == "Any" or name == M._legendaryWant) then
                 local res = M.buyLegendary()
@@ -86,12 +84,14 @@ function M.setAutoLegendary(on)
                 elseif res == 2 then
                     if M._ui then M._ui.notify("Already own: " .. name) end
                     M._legendaryOn = false
+                    M._core.cancelTask("shop.legendary")
                     if M._legendaryToggle then M._legendaryToggle.Set(false) end
                 end
             end
-            task.wait(4)
-        end
-    end)
+        end)
+    else
+        M._core.cancelTask("shop.legendary")
+    end
 end
 
 M.iceCastle = Vector3.new(6062.3, 155.3, -6880.9)
@@ -111,33 +111,33 @@ local function rengokuDetection()
 end
 
 function M.setRengoku(on)
+    local tp = M._core and M._core.modules.teleport
+    if tp and tp.autoCancel then tp.autoCancel() end
     M._rengokuOn = on and true or false
-    M._rengokuGen = (M._rengokuGen or 0) + 1
-    if not (M._rengokuOn and M._core) then return end
+    if not M._core then return end
+    if not M._rengokuOn then
+        M._core.cancelTask("shop.rengoku")
+        return
+    end
     local c = commF()
     if not c then if M._ui then M._ui.notify("Remote missing") end return end
-    local gen = M._rengokuGen
     M._rengokuScanAt = 0
-    M._core.spawn(function()
-        local tp = M._core.modules.teleport
-        while M._rengokuOn and M._rengokuGen == gen do
-            local part = rengokuDetection()
-            if part then
-                if tp then tp.go(part.Position + Vector3.new(0, 2, 0)) end
-                task.wait(0.8)
-                local ok, res = pcall(function() return c:InvokeServer("OpenRengoku") end)
-                if M._core then M._core.info("OpenRengoku", "ok=" .. tostring(ok), tostring(res)) end
-                if ok and res then
-                    if M._ui then M._ui.notify("Rengoku chest opened") end
-                    M._rengokuOn = false
-                    if M._rengokuToggle then M._rengokuToggle.Set(false) end
-                    return
-                end
-            else
-                if tp then tp.go(M.iceCastle + Vector3.new(0, 40, 0)) end
-                if M._ui then M._ui.notify("Locating Rengoku chest...") end
+    M._core.schedule("shop.rengoku", 1.5, function()
+        local part = rengokuDetection()
+        if part then
+            if tp then tp.go(part.Position + Vector3.new(0, 2, 0)) end
+            task.wait(0.8)
+            local ok, res = pcall(function() return c:InvokeServer("OpenRengoku") end)
+            if M._core then M._core.info("OpenRengoku", "ok=" .. tostring(ok), tostring(res)) end
+            if ok and res then
+                if M._ui then M._ui.notify("Rengoku chest opened") end
+                M._rengokuOn = false
+                M._core.cancelTask("shop.rengoku")
+                if M._rengokuToggle then M._rengokuToggle.Set(false) end
             end
-            task.wait(1.5)
+        else
+            if tp then tp.go(M.iceCastle + Vector3.new(0, 40, 0)) end
+            if M._ui then M._ui.notify("Locating Rengoku chest...") end
         end
     end)
 end

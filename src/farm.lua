@@ -10,9 +10,14 @@ M.config = {
     questInterval = 5, attackInterval = 0.2, heightOffset = 12,
     hoverRange = 250,
     bring = false,
-    equip = false, equipType = "Melee",
+    equip = true, equipType = "Melee",
     stat = "Melee", statAmount = 1,
 }
+M.modes = { "Level", "Nearest", "Boss", "Material", "Bones", "Chest" }
+M.farmMode = "Level"
+M._boneOn = false
+M.boneSpawn = Vector3.new(-9508.5, 141.2, 6086.1)
+M.boneMobs = { ["reborn skeleton"] = true, ["living zombie"] = true, ["demonic soul"] = true, ["posessed mummy"] = true }
 M._mobName = nil
 M._anchor, M._collecting = nil, false
 M._fruitSkip = setmetatable({}, { __mode = "k" })
@@ -374,17 +379,19 @@ function M.addPoint(stat, amount)
     if M._core then M._core.info("AddPoint", stat, amount) end
 end
 
-local function loop(flag, genKey, fn, interval)
-    if not M._core then return end
-    M[genKey] = (M[genKey] or 0) + 1
-    local gen = M[genKey]
-    M._core.spawn(function() while M[flag] and M[genKey] == gen do fn(); task.wait(interval) end end)
+local function autoCancelTween()
+    local tp = M._core and M._core.modules.teleport
+    if tp and tp.autoCancel then tp.autoCancel() end
 end
 
 function M.setStatAuto(on)
     M._statAuto = on
-    if on then loop("_statAuto", "_statGen", function() M.addPoint() end, 1)
-    else M._statGen = (M._statGen or 0) + 1 end
+    if not M._core then return end
+    if on then
+        M._core.schedule("farm.stats", 1, function() M.addPoint() end)
+    else
+        M._core.cancelTask("farm.stats")
+    end
 end
 
 function M._farmStep(combat, teleport)
@@ -514,9 +521,108 @@ function M.startWatchdog()
     end)
 end
 
+function M._syncFarmUI(mode, active)
+    if M._farmAction then
+        M._farmAction.SetActive(active, active and ("Active: " .. tostring(mode) .. "  •  Weapon: " .. M.config.equipType) or ("Selected: " .. tostring(M.farmMode) .. "  •  Weapon: " .. M.config.equipType))
+    end
+    if M._ui and M._ui.setStatus then
+        M._ui.setStatus(active and ("FARM: " .. tostring(mode):upper()) or "IDLE", active)
+    end
+end
+
+function M.stopAll()
+    autoCancelTween()
+    M._farmOn, M._bossOn, M._nearestOn, M._boneOn = false, false, false, false
+    M._farmGen = (M._farmGen or 0) + 1
+    M._nearestGen = (M._nearestGen or 0) + 1
+    M._bossGen = (M._bossGen or 0) + 1
+    M._boneGen = (M._boneGen or 0) + 1
+    M._target, M._anchor, M._collecting = nil, nil, false
+    local fr = M._core and M._core.modules.fruits
+    if fr and fr._chestOn then fr.setChestFarm(false) end
+    M._syncFarmUI(M.farmMode, false)
+end
+
+function M.setBoneFarm(on)
+    autoCancelTween()
+    M._boneOn = on and true or false
+    M._boneGen = (M._boneGen or 0) + 1
+    if on then M._farmOn, M._bossOn, M._nearestOn = false, false, false end
+    if not (on and M._core) then return end
+    local gen = M._boneGen
+    M._target, M._anchor = nil, nil
+    M._core.spawn(function()
+        local combat, teleport = M._core.modules.combat, M._core.modules.teleport
+        if combat and combat.setupHitId then combat.setupHitId() end
+        while M._boneOn and M._boneGen == gen do
+            local h, folder = hrp(), workspace:FindFirstChild("Enemies")
+            local list, best, bestD = {}, nil, nil
+            if h and folder then
+                local myPos = h.Position
+                for _, e in ipairs(folder:GetChildren()) do
+                    if M.boneMobs[e.Name:lower()] then
+                        local hum = e:FindFirstChildOfClass("Humanoid")
+                        local ep = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                        if hum and hum.Health > 0 and ep then
+                            list[#list + 1] = e
+                            local d = (ep.Position - myPos).Magnitude
+                            if not bestD or d < bestD then best, bestD = e, d end
+                        end
+                    end
+                end
+            end
+            if best and teleport and combat then
+                M._target = best
+                local ep = best:FindFirstChild("HumanoidRootPart") or best.PrimaryPart
+                if ep and h and (ep.Position - h.Position).Magnitude > M.config.hoverRange then
+                    teleport.go(ep.Position + Vector3.new(0, M.config.heightOffset, 0))
+                end
+                M.equipWeapon(M.config.equipType)
+                if M.config.bring then combat.attackMany(list) else combat.attackOnce(best) end
+                if combat.config.targetPlayers then combat.attackPlayersInRange(combat.config.playerRange) end
+                task.wait(M.config.attackInterval)
+            elseif teleport and h then
+                M._target = nil
+                local dist = (h.Position - M.boneSpawn).Magnitude
+                if dist > 150 then
+                    teleport.go(M.boneSpawn + Vector3.new(0, M.config.heightOffset, 0))
+                    task.wait(math.clamp(dist / math.max((teleport.config and teleport.config.speed) or 200, 1), 0.3, 40))
+                else
+                    task.wait(1.0)
+                end
+            else
+                task.wait(0.8)
+            end
+        end
+    end)
+    M._core.info("bone farm", on and "ON" or "OFF")
+end
+
+function M.startMode(mode)
+    mode = mode or M.farmMode or "Level"
+    M.farmMode = mode
+    M.stopAll()
+    if mode == "Level" then
+        M.setFarm(true)
+    elseif mode == "Nearest" then
+        M.setNearestFarm(true)
+    elseif mode == "Boss" then
+        M.setBossFarm(true)
+    elseif mode == "Material" then
+        M.setMaterialFarm(true)
+    elseif mode == "Bones" then
+        M.setBoneFarm(true)
+    elseif mode == "Chest" then
+        local fr = M._core and M._core.modules.fruits
+        if fr then fr.setChestFarm(true) end
+    end
+    M._syncFarmUI(mode, true)
+end
+
 function M.setFarm(on)
+    autoCancelTween()
     M._farmOn = on
-    if on then M._bossOn, M._nearestOn = false, false end
+    if on then M._bossOn, M._nearestOn, M._boneOn = false, false, false end
     if not M._core then return end
     M._curKey, M._target, M._collecting, M._anchor = nil, nil, false, nil
     M._killCount, M._killReq, M._prevAlive = 0, 8, nil
@@ -535,9 +641,10 @@ function M.setFarm(on)
 end
 
 function M.setNearestFarm(on)
+    autoCancelTween()
     M._nearestOn = on
     M._nearestGen = (M._nearestGen or 0) + 1
-    if on then M._farmOn, M._bossOn = false, false end
+    if on then M._farmOn, M._bossOn, M._boneOn = false, false, false end
     if not (on and M._core) then return end
     local gen = M._nearestGen
     M._mobName, M._anchor, M._target = nil, nil, nil
@@ -566,9 +673,10 @@ function M.setNearestFarm(on)
 end
 
 function M.setBossFarm(on)
+    autoCancelTween()
     M._bossOn = on
     M._bossGen = (M._bossGen or 0) + 1
-    if on then M._farmOn, M._nearestOn = false, false end
+    if on then M._farmOn, M._nearestOn, M._boneOn = false, false, false end
     if not (on and M._core) then return end
     local gen = M._bossGen
     M._target = nil
@@ -625,7 +733,7 @@ function M.setAutoNextIsland(on)
 end
 
 function M.stop()
-    M._statAuto, M._farmOn, M._bossOn, M._nearestOn = false, false, false, false
+    M._statAuto, M._farmOn, M._bossOn, M._nearestOn, M._boneOn = false, false, false, false, false
     local h = hrp()
     if h and h.Anchored then h.Anchored = false end
 end
@@ -635,7 +743,7 @@ function M.init(Core, UI)
 
     local cachedY, cachedOffset = nil, Vector3.zero
     Core.track(RunService.Heartbeat:Connect(function()
-        if not (M._farmOn or M._bossOn or M._nearestOn) then return end
+        if not (M._farmOn or M._bossOn or M._nearestOn or M._boneOn) then return end
         local h = hrp()
         if not h then return end
         if h.Anchored then h.Anchored = false end
@@ -684,56 +792,60 @@ function M.init(Core, UI)
 
     local page = UI.page("Farm")
 
-    UI.section(page, "LEVEL FARM")
-    UI.toggle(page, "Auto level farm", "Quest + move to quest mob + attack", false, function(s) M.setFarm(s) end)
-    UI.toggle(page, "Farm Nearest", "Farm the nearest mob (any type, no quest)", false, function(s) M.setNearestFarm(s) end)
-    local nextIslGroup = UI.group(page, "Sea2,Sea3")
-    UI.toggle(nextIslGroup, "Auto Next Island", "Auto-progress: farm the mob matching your level", false, function(s) M.setAutoNextIsland(s) end)
+    UI.section(page, "AUTO FARM")
+    UI.dropdown(page, "Farm mode", "Choose what to farm, then press Start", M.modes, function(sel)
+        M.farmMode = sel
+        if M._farmAction and M._farmAction.IsActive() then
+            M.startMode(sel)
+        else
+            M._syncFarmUI(sel, false)
+        end
+    end)
+    M._farmAction = UI.primaryAction(page, "Start Farming", "Stop Farming", "Selected: Level  •  Weapon: Melee", function(shouldStart)
+        if shouldStart then M.startMode(M.farmMode) else M.stopAll() end
+    end)
+
+    UI.section(page, "WEAPON & FARM SETTINGS")
+    UI.segmented(page, "Weapon Farm", { "Melee", "Sword", "Gun", "Fruit" }, M.config.equipType, function(w)
+        M.config.equipType = w
+        M.config.equip = true
+        local active = (M._farmAction and M._farmAction.IsActive()) or false
+        M._syncFarmUI(M.farmMode, active)
+    end)
     UI.slider(page, "Height offset", "Studs above the mob", 0, 40, M.config.heightOffset, function(v) M.config.heightOffset = v end)
     UI.toggle(page, "Bring mob", "Stack mobs on one spot under you", false, function(s) M.config.bring = s end)
-    UI.dropdown(page, "Auto equip", "Weapon to equip while farming", { "Melee", "Sword", "Gun", "Fruit" }, function(s) M.config.equipType = s end)
-    UI.toggle(page, "Auto equip on", "Equip the chosen weapon to farm with", false, function(s) M.config.equip = s end)
 
-    local function buildSeaFarm(seaTag, mobs, bosses, saber, materials)
+    local function buildSeaFarm(seaTag, mobs, bosses, materials)
         local g = UI.group(page, seaTag)
+        UI.section(g, "TARGETS (" .. seaTag:upper() .. ")")
         local labels = { "Auto (by level)" }
         for _, q in ipairs(mobs) do labels[#labels + 1] = q.label end
-        UI.dropdown(g, "Quest", "Target mob (Auto = by your level)", labels, function(sel)
+        UI.dropdown(g, "Quest", "Target mob for Level mode (Auto = by level)", labels, function(sel)
             if sel == "Auto (by level)" then M.selected = nil
             else for _, q in ipairs(mobs) do if q.label == sel then M.selected = q; break end end end
             M._curKey = nil
         end)
 
-        UI.section(g, "BOSS")
         local bl = {}
         for _, b in ipairs(bosses) do bl[#bl + 1] = ("%s (Lv %d)"):format(b.name, b.level) end
-        UI.dropdown(g, "Boss", "Boss to farm (long respawn)", bl, function(sel)
+        UI.dropdown(g, "Boss", "Target boss for Boss mode (incl. Saber Expert)", bl, function(sel)
             for _, b in ipairs(bosses) do if ("%s (Lv %d)"):format(b.name, b.level) == sel then M.selectedBoss = b; break end end
         end)
-        if saber then
-            UI.toggle(g, "Auto Saber", "Farm the Saber Expert to unlock the Saber", false, function(s)
-                if s then for _, b in ipairs(bosses) do if b.name == "Saber Expert" then M.selectedBoss = b; break end end end
-                M.setBossFarm(s)
-            end)
-        end
 
         if materials then
-            UI.section(g, "MATERIALS")
             local mlabels = {}
             for _, m in ipairs(materials) do mlabels[#mlabels + 1] = m.mat .. "  (" .. m.mob .. ")" end
-            UI.dropdown(g, "Material", "Material to farm (its source mob)", mlabels, function(sel)
+            UI.dropdown(g, "Material", "Target material for Material mode", mlabels, function(sel)
                 for _, m in ipairs(materials) do if (m.mat .. "  (" .. m.mob .. ")") == sel then M._matMob = m.mob; break end end
             end)
-            UI.toggle(g, "Material Farm", "Farm the source mob of the selected material", false, function(s) M.setMaterialFarm(s) end)
         end
     end
 
-    buildSeaFarm("Sea1", M.sea1, M.bosses, true, nil)
-    buildSeaFarm("Sea2", M.sea2, M.bosses2, false, M.sea2materials)
-    buildSeaFarm("Sea3", M.sea3, M.bosses3, false, M.sea3materials)
-    UI.toggle(page, "Farm Boss", "Go to the selected boss and kill it on respawn", false, function(s) M.setBossFarm(s) end)
+    buildSeaFarm("Sea1", M.sea1, M.bosses, nil)
+    buildSeaFarm("Sea2", M.sea2, M.bosses2, M.sea2materials)
+    buildSeaFarm("Sea3", M.sea3, M.bosses3, M.sea3materials)
 
-    UI.section(page, "STATS")
+    UI.section(page, "AUTO STATS")
     UI.dropdown(page, "Stat", "Stat to level up", M.stats, function(s) M.config.stat = s end)
     UI.slider(page, "Amount", "Points per add", 1, 100, M.config.statAmount, function(v) M.config.statAmount = v end)
     UI.toggle(page, "Auto add points", "Spend points continuously", false, function(s) M.setStatAuto(s) end)

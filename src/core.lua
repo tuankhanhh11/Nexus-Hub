@@ -5,6 +5,7 @@ Core.logs = {}
 Core._conns = {}
 Core._threads = {}
 Core._threadSet = {}
+Core._tasks = {}
 Core._cleanups = {}
 Core.modules = {}
 
@@ -72,6 +73,33 @@ function Core.spawn(fn, ...)
     th = spawn(wrapped, ...)
     if not done and th and type(th) == "thread" then Core._threadSet[th] = true end
     return th
+end
+
+-- Keyed scheduler: guarantees at most one loop per key, catches errors, and prevents catch-up bursts.
+function Core.cancelTask(key)
+    local entry = Core._tasks[key]
+    if entry then
+        entry.active = false
+        Core._tasks[key] = nil
+    end
+end
+function Core.schedule(key, interval, fn)
+    Core.cancelTask(key)
+    local entry = { active = true }
+    Core._tasks[key] = entry
+    Core.spawn(function()
+        while entry.active do
+            local ok, err = pcall(fn)
+            if not ok then Core.warn("task", key, tostring(err)) end
+            if not entry.active then break end
+            local waitSec = (type(interval) == "function") and interval() or interval
+            waitSec = tonumber(waitSec) or 0.1
+            if waitSec < 0.02 then waitSec = 0.02 end
+            task.wait(waitSec)
+        end
+        if Core._tasks[key] == entry then Core._tasks[key] = nil end
+    end)
+    return entry
 end
 function Core.onCleanup(fn)
     Core._cleanups[#Core._cleanups + 1] = fn
@@ -167,6 +195,8 @@ function Core.unload()
         if type(m) == "table" and type(m.stop) == "function" then pcall(m.stop) end
     end
     for _, fn in ipairs(Core._cleanups) do pcall(fn) end
+    for _, entry in pairs(Core._tasks) do entry.active = false end
+    Core._tasks = {}
     for _, c in ipairs(Core._conns) do pcall(function() c:Disconnect() end) end
     for th in pairs(Core._threadSet) do if cancel then pcall(cancel, th) end end
     for _, th in ipairs(Core._threads) do if cancel then pcall(cancel, th) end end

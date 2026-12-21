@@ -80,33 +80,31 @@ function M.init(Core, UI)
     local function setText(lbl, key, val)
         if prev[key] ~= val then prev[key] = val; lbl.Text = val end
     end
-    Core.spawn(function()
-        while M._running do
-            local now = os.clock()
-            if now - lastSeaCheck >= 5 then
-                lastSeaCheck = now
-                if not realmMod then
-                    local okR, mod = pcall(function() return require(RS.Util.Realm) end)
-                    if okR then realmMod = mod end
-                end
-                if realmMod then
-                    local ok, sea = pcall(function() return realmMod.getCurrentSeaAsync() end)
-                    if ok and sea then M.sea = sea; UI.setSea(sea) end
-                end
+    Core.schedule("info.poll", 2, function()
+        if not M._running then Core.cancelTask("info.poll"); return end
+        local now = os.clock()
+        if now - lastSeaCheck >= 5 then
+            lastSeaCheck = now
+            if not realmMod then
+                local okR, mod = pcall(function() return require(RS.Util.Realm) end)
+                if okR then realmMod = mod end
             end
-            if UI.gui and UI.gui.Enabled and (not UI.root or UI.root.Visible) and page.Visible then
-                setText(v.sea, "sea", M.sea)
-                setText(v.uptime, "uptime", uptime())
-                setText(v.level, "level", tostring(dataVal("Level") or "?"))
-                setText(v.beli, "beli", comma(dataVal("Beli") or 0))
-                setText(v.frag, "frag", comma(dataVal("Fragments") or 0))
-                setText(v.race, "race", tostring(dataVal("Race") or "?"))
-                setText(v.fruit, "fruit", tostring(dataVal("DevilFruit") or "None"))
-                setText(v.sword, "sword", equipped("Sword"))
-                setText(v.gun, "gun", equipped("Gun"))
-                setText(v.melee, "melee", equipped("Melee"))
+            if realmMod then
+                local ok, sea = pcall(function() return realmMod.getCurrentSeaAsync() end)
+                if ok and sea then M.sea = sea; UI.setSea(sea) end
             end
-            task.wait(2)
+        end
+        if UI.gui and UI.gui.Enabled and (not UI.root or UI.root.Visible) and page.Visible then
+            setText(v.sea, "sea", M.sea)
+            setText(v.uptime, "uptime", uptime())
+            setText(v.level, "level", tostring(dataVal("Level") or "?"))
+            setText(v.beli, "beli", comma(dataVal("Beli") or 0))
+            setText(v.frag, "frag", comma(dataVal("Fragments") or 0))
+            setText(v.race, "race", tostring(dataVal("Race") or "?"))
+            setText(v.fruit, "fruit", tostring(dataVal("DevilFruit") or "None"))
+            setText(v.sword, "sword", equipped("Sword"))
+            setText(v.gun, "gun", equipped("Gun"))
+            setText(v.melee, "melee", equipped("Melee"))
         end
     end)
 

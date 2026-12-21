@@ -7,10 +7,16 @@ local VIM = game:GetService("VirtualInputManager")
 local LP = Players.LocalPlayer
 
 local M = {}
+M.SPEEDS = {
+    Low = 0.25,
+    Medium = 0.15,
+    Fast = 0.08,
+    ["Super Fast"] = 0.04,
+}
 M.config = {
     range = 120, delay = 0.15,
     targetPlayers = true, playerRange = 60,
-    fast = false,
+    fast = false, fastMode = "Medium",
     auraRange = 60, losCheck = true,
     aimSmooth = 0.15,
     clickInterval = 0.25,
@@ -18,6 +24,7 @@ M.config = {
     followDist = 6, attack1v1 = false,
     spectate = false, aim = false,
 }
+M._attacking, M._lastAtkAt = false, 0
 M.lastHitId = nil
 M._combo, M._hooked = 0, false
 M._mobAuto, M._playerAuto, M._aura, M._autoClick, M._follow = false, false, false, false, false
@@ -47,7 +54,27 @@ local function net()
     _regHit = n:FindFirstChild("RE/RegisterHit")
     return _regAtk, _regHit
 end
-local function effDelay() return M.config.fast and 0.08 or M.config.delay end
+local function effDelay()
+    return M.SPEEDS[M.config.fastMode] or (M.config.fast and 0.08 or M.config.delay)
+end
+local function autoCancelTween()
+    local tp = M._core and M._core.modules.teleport
+    if tp and tp.autoCancel then tp.autoCancel() end
+end
+local function fireFruitM1(targetPos, hrpPart)
+    local ch = LP.Character
+    local tool = ch and ch:FindFirstChildOfClass("Tool")
+    if not tool then return end
+    local orig = tool:GetAttribute("OriginalName")
+    local isFruit = (tool.ToolTip == "Blox Fruit") or (orig and tostring(orig):find("-") ~= nil)
+    if not isFruit then return end
+    local lcr = tool:FindFirstChild("LeftClickRemote")
+    if lcr and hrpPart and targetPos then
+        local delta = targetPos - hrpPart.Position
+        local dir = (delta.Magnitude > 0.01) and delta.Unit or hrpPart.CFrame.LookVector
+        pcall(function() lcr:FireServer(dir, M._combo) end)
+    end
+end
 
 function M.hrp() local ch = LP and LP.Character; return ch and ch:FindFirstChild("HumanoidRootPart") end
 
@@ -208,27 +235,48 @@ function M.nearestPlayer(range)
 end
 
 function M.attackOnce(enemy)
+    if not enemy or M._attacking then return end
+    local now = os.clock()
+    if (now - M._lastAtkAt) < effDelay() then return end
+    M._attacking = true
+    M._lastAtkAt = now
     ensureNotRod()
     local RegisterAttack, RegisterHit = net()
-    if not (RegisterAttack and RegisterHit and enemy) then return end
     local part = enemy:FindFirstChild("HumanoidRootPart") or enemy.PrimaryPart
         or enemy:FindFirstChildWhichIsA("BasePart")
-    if not part then return end
-    M._combo = (M._combo % 4) + 1
-    RegisterAttack:FireServer(0.4, M._combo)
-    RegisterHit:FireServer(part, {}, nil, M.lastHitId)   -- 4th arg = captured hitId; without it the hit is ignored
+    if RegisterAttack and RegisterHit and part then
+        M._combo = (M._combo % 4) + 1
+        pcall(function()
+            RegisterAttack:FireServer(0.4, M._combo)
+            RegisterHit:FireServer(part, {}, nil, M.lastHitId)
+        end)
+        fireFruitM1(part.Position, M.hrp())
+    end
+    M._attacking = false
 end
 
 function M.attackMany(list)
+    if #list == 0 or M._attacking then return end
+    local now = os.clock()
+    if (now - M._lastAtkAt) < effDelay() then return end
+    M._attacking = true
+    M._lastAtkAt = now
     ensureNotRod()
     local RegisterAttack, RegisterHit = net()
-    if not (RegisterAttack and RegisterHit) or #list == 0 then return end
-    M._combo = (M._combo % 4) + 1
-    RegisterAttack:FireServer(0.4, M._combo)
-    for _, e in ipairs(list) do
-        local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
-        if part then RegisterHit:FireServer(part, {}, nil, M.lastHitId) end
+    if RegisterAttack and RegisterHit then
+        M._combo = (M._combo % 4) + 1
+        pcall(function() RegisterAttack:FireServer(0.4, M._combo) end)
+        local h, firstPos = M.hrp(), nil
+        for _, e in ipairs(list) do
+            local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+            if part then
+                if not firstPos then firstPos = part.Position end
+                pcall(function() RegisterHit:FireServer(part, {}, nil, M.lastHitId) end)
+            end
+        end
+        if firstPos then fireFruitM1(firstPos, h) end
     end
+    M._attacking = false
 end
 
 function M.playersInRange(range)
@@ -251,55 +299,51 @@ end
 
 function M.setMobAuto(on)
     M._mobAuto = on and true or false
-    M._mobAutoGen = (M._mobAutoGen or 0) + 1
-    if M._mobAuto and M._core then
-        local gen = M._mobAutoGen
-        M._core.spawn(function()
-            while M._mobAuto and M._mobAutoGen == gen do
-                M.attackOnce(M.nearest(M.config.range))
-                task.wait(effDelay())
-            end
+    if not M._core then return end
+    if M._mobAuto then
+        M._core.schedule("combat.mobAuto", effDelay, function()
+            M.attackOnce(M.nearest(M.config.range))
         end)
+    else
+        M._core.cancelTask("combat.mobAuto")
     end
 end
 
 function M.setPlayerAuto(on)
+    autoCancelTween()
     M._playerAuto = on and true or false
-    M._playerAutoGen = (M._playerAutoGen or 0) + 1
-    if M._playerAuto and M._core then
-        local gen = M._playerAutoGen
-        M._core.spawn(function()
-            while M._playerAuto and M._playerAutoGen == gen do
-                M.attackPlayersInRange(M.config.playerRange)
-                task.wait(effDelay())
-            end
+    if not M._core then return end
+    if M._playerAuto then
+        M._core.schedule("combat.playerAuto", effDelay, function()
+            M.attackPlayersInRange(M.config.playerRange)
         end)
+    else
+        M._core.cancelTask("combat.playerAuto")
     end
 end
 
 function M.setAura(on)
+    autoCancelTween()
     M._aura = on and true or false
-    M._auraGen = (M._auraGen or 0) + 1
-    if M._aura and M._core then
-        local gen = M._auraGen
-        M._core.spawn(function()
-            while M._aura and M._auraGen == gen do
-                local h, folder = M.hrp(), workspace:FindFirstChild("Enemies")
-                if h and folder then
-                    local list = {}
-                    for _, e in ipairs(folder:GetChildren()) do
-                        local hum = e:FindFirstChildOfClass("Humanoid")
-                        local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
-                        if hum and hum.Health > 0 and part and (part.Position - h.Position).Magnitude <= M.config.auraRange then
-                            if not M.config.losCheck or losClear(h.Position, part, e) then list[#list + 1] = e end
-                        end
+    if not M._core then return end
+    if M._aura then
+        M._core.schedule("combat.aura", effDelay, function()
+            local h, folder = M.hrp(), workspace:FindFirstChild("Enemies")
+            if h and folder then
+                local list = {}
+                for _, e in ipairs(folder:GetChildren()) do
+                    local hum = e:FindFirstChildOfClass("Humanoid")
+                    local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                    if hum and hum.Health > 0 and part and (part.Position - h.Position).Magnitude <= M.config.auraRange then
+                        if not M.config.losCheck or losClear(h.Position, part, e) then list[#list + 1] = e end
                     end
-                    M.attackMany(list)
                 end
-                if M.config.targetPlayers then M.attackPlayersInRange(M.config.auraRange) end
-                task.wait(effDelay())
+                M.attackMany(list)
             end
+            if M.config.targetPlayers then M.attackPlayersInRange(M.config.auraRange) end
         end)
+    else
+        M._core.cancelTask("combat.aura")
     end
 end
 
@@ -314,36 +358,33 @@ function M.pressKey(name)
 end
 function M.setAutoClick(on)
     M._autoClick = on and true or false
-    M._autoClickGen = (M._autoClickGen or 0) + 1
-    if M._autoClick and M._core then
-        local gen = M._autoClickGen
-        M._core.spawn(function()
-            while M._autoClick and M._autoClickGen == gen do
-                for k, enabled in pairs(M.config.keys) do
-                    if not M._autoClick or M._autoClickGen ~= gen then break end
-                    if enabled then M.pressKey(k) end
-                end
-                task.wait(M.config.clickInterval)
+    if not M._core then return end
+    if M._autoClick then
+        M._core.schedule("combat.autoClick", function() return M.config.clickInterval end, function()
+            for k, enabled in pairs(M.config.keys) do
+                if not M._autoClick then break end
+                if enabled then M.pressKey(k) end
             end
         end)
+    else
+        M._core.cancelTask("combat.autoClick")
     end
 end
 
 function M.setFollow(on)
+    autoCancelTween()
     M._follow = on and true or false
-    M._followGen = (M._followGen or 0) + 1
-    if M._follow and M._core then
-        local gen = M._followGen
-        M._core.spawn(function()
-            while M._follow and M._followGen == gen do
-                local tp = M._core.modules.teleport
-                local ch = M.nearestPlayer()
-                local ph = ch and ch:FindFirstChild("HumanoidRootPart")
-                if tp and ph then tp.go(ph.Position + ph.CFrame.LookVector * -M.config.followDist) end
-                if M.config.attack1v1 and ch then M.attackOnce(ch) end
-                task.wait(0.3)
-            end
+    if not M._core then return end
+    if M._follow then
+        M._core.schedule("combat.follow", 0.3, function()
+            local tp = M._core.modules.teleport
+            local ch = M.nearestPlayer()
+            local ph = ch and ch:FindFirstChild("HumanoidRootPart")
+            if tp and ph then tp.go(ph.Position + ph.CFrame.LookVector * -M.config.followDist) end
+            if M.config.attack1v1 and ch then M.attackOnce(ch) end
         end)
+    else
+        M._core.cancelTask("combat.follow")
     end
 end
 
@@ -403,27 +444,29 @@ function M.chat(msg)
 end
 function M.setNoStun(on)
     M._noStunOn = on and true or false
-    M._noStunGen = (M._noStunGen or 0) + 1
-    if M._noStunOn and M._core then
-        local gen = M._noStunGen
-        M._core.spawn(function()
-            while M._noStunOn and M._noStunGen == gen do
-                local ch = LP.Character
-                local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-                if ch and hum then
-                    if hum.PlatformStand then hum.PlatformStand = false end
-                    for _, a in ipairs({ "Stun", "Stunned" }) do
-                        if ch:GetAttribute(a) then ch:SetAttribute(a, false) end
-                    end
+    if not M._core then return end
+    if M._noStunOn then
+        M._core.schedule("combat.noStun", 0.1, function()
+            local ch = LP.Character
+            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            if ch and hum then
+                if hum.PlatformStand then hum.PlatformStand = false end
+                for _, a in ipairs({ "Stun", "Stunned" }) do
+                    if ch:GetAttribute(a) then ch:SetAttribute(a, false) end
                 end
-                task.wait(0.1)
             end
         end)
+    else
+        M._core.cancelTask("combat.noStun")
     end
 end
 function M.setBounty(on)
+    autoCancelTween()
     M._bountyOn = on and true or false
     M._bountyGen = (M._bountyGen or 0) + 1
+    if M._ui and M._ui.setStatus then
+        M._ui.setStatus(M._bountyOn and "BOUNTY HUNT" or "IDLE", M._bountyOn)
+    end
     if not (M._bountyOn and M._core) then return end
     local gen = M._bountyGen
     M._core.spawn(function()
@@ -473,7 +516,7 @@ function M.stop()
 end
 
 function M.init(Core, UI)
-    M._core = Core
+    M._core, M._ui = Core, UI
     M.installCapture()
 
     Core.track(RunService.RenderStepped:Connect(function()
@@ -498,14 +541,18 @@ function M.init(Core, UI)
     end))
 
     local page = UI.page("Combat")
-    UI.section(page, "ATTACK & AURA")
-    UI.toggle(page, "Auto attack (mobs)", "Attack the nearest mob (standalone)", false, function(s) M.setMobAuto(s) end)
+    UI.section(page, "ATTACK & SPEED")
+    UI.segmented(page, "Fast Attack", { "Low", "Medium", "Fast", "Super Fast" }, M.config.fastMode, function(mode)
+        M.config.fastMode = mode
+        M.config.fast = (mode == "Fast" or mode == "Super Fast")
+    end)
+    UI.toggle(page, "Auto attack (mobs)", "Attack the nearest mob (supports Fruit M1)", false, function(s) M.setMobAuto(s) end)
     UI.slider(page, "Attack range", "Mob detection radius", 1, 300, M.config.range, function(v) M.config.range = v end)
-    UI.toggle(page, "Fast attack", "Minimum delay between hits", M.config.fast, function(s) M.config.fast = s end)
+
+    UI.section(page, "KILL AURA")
     UI.toggle(page, "Kill aura", "Hit everything in range (mobs + players)", false, function(s) M.setAura(s) end)
     UI.slider(page, "Aura range", "Radius", 10, 200, M.config.auraRange, function(v) M.config.auraRange = v end)
     UI.toggle(page, "Line of sight", "Only hit visible targets", M.config.losCheck, function(s) M.config.losCheck = s end)
-    UI.toggle(page, "Attack players while farming", "Hit nearby players during auto-farm too", M.config.targetPlayers, function(s) M.config.targetPlayers = s end)
 
     UI.section(page, "AUTO SKILLS")
     UI.toggle(page, "Auto skills", "Auto-press the skill keys", false, function(s) M.setAutoClick(s) end)
@@ -521,30 +568,32 @@ function M.init(Core, UI)
     UI.chipRow(page, "Skill keys", "Toggle keys in rotation", keyItems)
     UI.slider(page, "Skill interval (ms)", "Delay between key series", 100, 1000, math.floor(M.config.clickInterval * 1000), function(v) M.config.clickInterval = v / 1000 end)
 
-    UI.section(page, "PVP & AIM")
-    UI.toggle(page, "Auto attack players", "Attack the nearby players", false, function(s) M.setPlayerAuto(s) end)
-    UI.slider(page, "Player range", "Player detection radius", 10, 200, M.config.playerRange, function(v) M.config.playerRange = v end)
-    UI.toggle(page, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s end)
-    UI.slider(page, "Smoothness", "Lower = smoother", 3, 100, math.floor(M.config.aimSmooth * 100), function(v) M.config.aimSmooth = v / 100 end)
-    UI.toggle(page, "Follow nearest", "Teleport onto the nearest player", false, function(s) M.setFollow(s) end)
-    UI.toggle(page, "1v1 (attack target)", "Attack the followed player", false, function(s) M.config.attack1v1 = s end)
-    UI.toggle(page, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s end)
-    UI.button(page, "Show captured hit id", "hitId from your last real M1", function()
+    local pvp = UI.page("PvP")
+    UI.section(pvp, "PLAYER COMBAT")
+    UI.toggle(pvp, "Auto attack players", "Attack nearby players", false, function(s) M.setPlayerAuto(s) end)
+    UI.slider(pvp, "Player range", "Player detection radius", 10, 200, M.config.playerRange, function(v) M.config.playerRange = v end)
+    UI.toggle(pvp, "Attack players while farming", "Hit nearby players during auto-farm too", M.config.targetPlayers, function(s) M.config.targetPlayers = s end)
+    UI.toggle(pvp, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s end)
+    UI.slider(pvp, "Smoothness", "Lower = smoother", 3, 100, math.floor(M.config.aimSmooth * 100), function(v) M.config.aimSmooth = v / 100 end)
+    UI.toggle(pvp, "Follow nearest", "Teleport onto the nearest player", false, function(s) M.setFollow(s) end)
+    UI.toggle(pvp, "1v1 (attack target)", "Attack the followed player", false, function(s) M.config.attack1v1 = s end)
+    UI.toggle(pvp, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s end)
+    UI.button(pvp, "Show captured hit id", "hitId from your last real M1", function()
         UI.notify(M.lastHitId and ("hitId: " .. tostring(M.lastHitId)) or "No hitId yet — do one real M1")
     end)
 
-    UI.section(page, "AUTO BOUNTY V4")
-    UI.toggle(page, "Auto Bounty", "Hunt players (fly to target, attack, guards)", false, function(s) M.setBounty(s) end)
-    UI.dropdown(page, "Target team", "Which team to hunt", { "Both", "Pirates", "Marines" }, function(s) M.bounty.team = s end)
-    UI.dropdown(page, "Farm method", "How to pick the target", { "Nearest", "Lowest HP" }, function(s) M.bounty.method = s end)
-    UI.toggle(page, "Don't attack friends", "Skip your Roblox friends", M.bounty.noFriends, function(s) M.bounty.noFriends = s end)
-    UI.toggle(page, "Don't attack Cup holders", "Skip players holding a Cup (truce)", M.bounty.noCup, function(s) M.bounty.noCup = s end)
-    UI.toggle(page, "No stun", "Counter stun (PlatformStand / stun attributes)", false, function(s) M.setNoStun(s) end)
-    UI.toggle(page, "Invisible from Ken", "Best-effort: strike from behind/above", M.bounty.invisKen, function(s) M.bounty.invisKen = s end)
-    UI.toggle(page, "Chat after kill", "Send a message when a target dies", M.bounty.chatKill, function(s) M.bounty.chatKill = s end)
-    UI.textbox(page, "Kill message (default: gg)", function(t) M.bounty.chatMsg = (t ~= "" and t) or "gg" end)
-    UI.slider(page, "Safe zone HP %", "Retreat below this health", 0, 100, M.bounty.safePct, function(v) M.bounty.safePct = v end)
-    UI.slider(page, "Max time on target (s)", "Switch after this many seconds", 5, 60, M.bounty.maxTime, function(v) M.bounty.maxTime = v end)
+    UI.section(pvp, "AUTO BOUNTY V4")
+    UI.toggle(pvp, "Auto Bounty", "Hunt players (fly to target, attack, guards)", false, function(s) M.setBounty(s) end)
+    UI.dropdown(pvp, "Target team", "Which team to hunt", { "Both", "Pirates", "Marines" }, function(s) M.bounty.team = s end)
+    UI.dropdown(pvp, "Farm method", "How to pick the target", { "Nearest", "Lowest HP" }, function(s) M.bounty.method = s end)
+    UI.toggle(pvp, "Don't attack friends", "Skip your Roblox friends", M.bounty.noFriends, function(s) M.bounty.noFriends = s end)
+    UI.toggle(pvp, "Don't attack Cup holders", "Skip players holding a Cup (truce)", M.bounty.noCup, function(s) M.bounty.noCup = s end)
+    UI.toggle(pvp, "No stun", "Counter stun (PlatformStand / stun attributes)", false, function(s) M.setNoStun(s) end)
+    UI.toggle(pvp, "Invisible from Ken", "Best-effort: strike from behind/above", M.bounty.invisKen, function(s) M.bounty.invisKen = s end)
+    UI.toggle(pvp, "Chat after kill", "Send a message when a target dies", M.bounty.chatKill, function(s) M.bounty.chatKill = s end)
+    UI.textbox(pvp, "Kill message (default: gg)", function(t) M.bounty.chatMsg = (t ~= "" and t) or "gg" end)
+    UI.slider(pvp, "Safe zone HP %", "Retreat below this health", 0, 100, M.bounty.safePct, function(v) M.bounty.safePct = v end)
+    UI.slider(pvp, "Max time on target (s)", "Switch after this many seconds", 5, 60, M.bounty.maxTime, function(v) M.bounty.maxTime = v end)
 
     Core.register("combat", M)
     return M

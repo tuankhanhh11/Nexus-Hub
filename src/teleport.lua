@@ -6,9 +6,10 @@ local RunService = game:GetService("RunService")
 local LP = Players.LocalPlayer
 
 local M = {}
-M.config = { speed = 200 }   -- studs/s; 200 suits the huge Sea 3 map. Drop to ~100 if anti-cheat kicks/loopbacks.
+M.config = { speed = 200, autoStop = true }   -- autoStop cancels active tween whenever a feature toggles
 M._tween = nil
 M._tweenConn = nil
+M._tweenTarget = nil
 M._charParts = {}
 M.waypoints = {}
 
@@ -91,22 +92,42 @@ M.bosses = {
 }
 
 function M.hrp() local ch = LP and LP.Character; return ch and ch:FindFirstChild("HumanoidRootPart") end
+function M.isActive() return M._tween ~= nil end
 function M.cancel()
+    M._tweenTarget = nil
     if M._tweenConn then pcall(function() M._tweenConn:Disconnect() end); M._tweenConn = nil end
     if M._tween then pcall(function() M._tween:Cancel() end); M._tween = nil end
+    local h = M.hrp()
+    if h then h.AssemblyLinearVelocity = Vector3.zero end
+end
+function M.autoCancel()
+    if M.config.autoStop and M._tween then M.cancel() end
 end
 
 function M.go(pos)
     local hrp = M.hrp()
-    if not hrp then return end
+    if not hrp or not pos then return end
     local dist = (hrp.Position - pos).Magnitude
+    -- Avoid TweenService churn for tiny hops
+    if dist <= 10 then
+        M.cancel()
+        hrp.CFrame = CFrame.new(pos)
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        return
+    end
+    -- Skip recreating tween if already flying to virtually the same point
+    if M._tween and M._tweenTarget and (M._tweenTarget - pos).Magnitude < 4 then
+        return M._tween
+    end
     local t = math.clamp(dist / math.max(M.config.speed, 1), 0.05, 90)
     M.cancel()
+    M._tweenTarget = pos
     local tw = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), { CFrame = CFrame.new(pos) })
     M._tween = tw
     M._tweenConn = tw.Completed:Connect(function()
         if M._tween == tw then
             M._tween = nil
+            M._tweenTarget = nil
             if M._tweenConn then M._tweenConn:Disconnect(); M._tweenConn = nil end
         end
     end)
@@ -130,8 +151,11 @@ local function playerLevel()
 end
 
 function M.setAutoSecondSea(on)
+    M.autoCancel()
     M._seaOn = on
+    M._seaGen = (M._seaGen or 0) + 1
     if not (on and M._core) then return end
+    local gen = M._seaGen
     M._core.spawn(function()
         local function finish(msg)
             if msg and M._ui then M._ui.notify(msg) end
@@ -145,7 +169,7 @@ function M.setAutoSecondSea(on)
         end
         M.go(M.secondSea.captain + Vector3.new(0, 4, 0))
         for _ = 1, 80 do
-            if not M._seaOn then return end
+            if not M._seaOn or M._seaGen ~= gen then return end
             local h = M.hrp()
             if h and (h.Position - M.secondSea.captain).Magnitude < 25 then break end
             task.wait(0.25)
@@ -163,9 +187,13 @@ end
 
 M.thirdSea = { level = 1500 }
 function M.setAutoThirdSea(on)
+    M.autoCancel()
     M._sea3On = on
+    M._sea3Gen = (M._sea3Gen or 0) + 1
     if not (on and M._core) then return end
+    local gen = M._sea3Gen
     M._core.spawn(function()
+        if not M._sea3On or M._sea3Gen ~= gen then return end
         local function finish(msg)
             if msg and M._ui then M._ui.notify(msg) end
             M._sea3On = false
@@ -295,6 +323,17 @@ function M.init(Core, UI)
         addBtn(w); nameBox.Text = ""
         UI.notify("Saved: " .. name)
     end)
+
+    local settingsPage = UI.page("Settings")
+    if settingsPage then
+        UI.section(settingsPage, "MOVEMENT & TWEEN")
+        UI.toggle(settingsPage, "Auto Stop Tween", "Cancel active flight immediately on toggle changes", M.config.autoStop, function(s)
+            M.config.autoStop = s
+            if s then M.cancel() end
+        end)
+        UI.slider(settingsPage, "Tween speed", "Flight speed (studs/s)", 80, 350, M.config.speed, function(v) M.config.speed = v end)
+        UI.button(settingsPage, "Stop tween now", "Immediately stop any active flight", function() M.cancel(); UI.notify("Tween stopped") end)
+    end
 
     Core.register("teleport", M)
     return M

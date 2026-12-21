@@ -53,11 +53,9 @@ end
 
 function M.setSnipe(on)
     M._snipe = on
-    M._snipeGen = (M._snipeGen or 0) + 1
-    if not (on and M._core) then return end
-    local gen = M._snipeGen
-    M._core.spawn(function()
-        while M._snipe and M._snipeGen == gen do
+    if not M._core then return end
+    if on then
+        M._core.schedule("fruits.snipe", function() return M.config.storePoll end, function()
             if M.selectedFruit then
                 for _, v in pairs(M.getStock()) do
                     if type(v) == "table" and v.OnSale and v.ColorName == M.selectedFruit then
@@ -66,9 +64,10 @@ function M.setSnipe(on)
                     end
                 end
             end
-            task.wait(M.config.storePoll)
-        end
-    end)
+        end)
+    else
+        M._core.cancelTask("fruits.snipe")
+    end
 end
 
 function M.storeHeld()
@@ -93,12 +92,14 @@ end
 
 function M.setStore(on)
     M._store = on
-    M._storeGen = (M._storeGen or 0) + 1
-    if not (on and M._core) then return end
-    local gen = M._storeGen
-    M._core.spawn(function()
-        while M._store and M._storeGen == gen do M.storeHeld(); task.wait(M.config.storeHandPoll) end
-    end)
+    if not M._core then return end
+    if on then
+        M._core.schedule("fruits.store", function() return M.config.storeHandPoll end, function()
+            M.storeHeld()
+        end)
+    else
+        M._core.cancelTask("fruits.store")
+    end
 end
 
 local function dealerName()
@@ -263,22 +264,20 @@ function M.collectNearestOnce()
 end
 
 function M.setCollect(on)
+    local tp = teleport()
+    if tp and tp.autoCancel then tp.autoCancel() end
     M._collect = on
-    M._collectGen = (M._collectGen or 0) + 1
-    if not (on and M._core) then return end
-    local gen = M._collectGen
-    M._core.spawn(function()
-        while M._collect and M._collectGen == gen do
+    if not M._core then return end
+    if on then
+        M._core.schedule("fruits.collect", 0.6, function()
             local farm = M._core.modules.farm
-            if farm and farm._farmOn then
-                task.wait(0.5)
-            elseif M.collectNearestOnce() then
-                task.wait(0.5)
-            else
-                task.wait(0.8)
+            if not (farm and (farm._farmOn or farm._boneOn or farm._bossOn or farm._nearestOn)) then
+                M.collectNearestOnce()
             end
-        end
-    end)
+        end)
+    else
+        M._core.cancelTask("fruits.collect")
+    end
 end
 
 M._chestCache, M._chestCacheAt = nil, 0
@@ -304,6 +303,8 @@ function M.chests(forceRefresh)
 end
 
 function M.setChestFarm(on)
+    local tp0 = teleport()
+    if tp0 and tp0.autoCancel then tp0.autoCancel() end
     M._chestOn = on
     M._chestGen = (M._chestGen or 0) + 1
     M._collected = setmetatable({}, { __mode = "k" })
@@ -341,34 +342,30 @@ end
 
 function M.setChestESP(on)
     M._chestEspOn = on
-    M._chestEspGen = (M._chestEspGen or 0) + 1
     if not on then
+        if M._core then M._core.cancelTask("fruits.chestEsp") end
         for _, hl in pairs(M._chestEsp) do pcall(function() hl:Destroy() end) end
         M._chestEsp = {}
         return
     end
     if not M._core then return end
-    local gen = M._chestEspGen
-    M._core.spawn(function()
-        local first = true
-        while M._chestEspOn and M._chestEspGen == gen do
-            local list = M.chests()
-            local live = {}
-            if first and M._ui then M._ui.notify(#list .. " chest(s) found"); first = false end
-            for _, ch in ipairs(list) do
-                live[ch.model] = true
-                if not M._chestEsp[ch.model] then
-                    local hl = Instance.new("Highlight")
-                    hl.FillColor = Color3.fromRGB(255, 210, 60)
-                    hl.OutlineColor = Color3.fromRGB(255, 255, 255)
-                    hl.Adornee = ch.model; hl.Parent = ch.model
-                    M._chestEsp[ch.model] = hl
-                end
+    local first = true
+    M._core.schedule("fruits.chestEsp", 2, function()
+        local list = M.chests()
+        local live = {}
+        if first and M._ui then M._ui.notify(#list .. " chest(s) found"); first = false end
+        for _, ch in ipairs(list) do
+            live[ch.model] = true
+            if not M._chestEsp[ch.model] then
+                local hl = Instance.new("Highlight")
+                hl.FillColor = Color3.fromRGB(255, 210, 60)
+                hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+                hl.Adornee = ch.model; hl.Parent = ch.model
+                M._chestEsp[ch.model] = hl
             end
-            for m, hl in pairs(M._chestEsp) do
-                if not live[m] or not m.Parent then pcall(function() hl:Destroy() end); M._chestEsp[m] = nil end
-            end
-            task.wait(2)
+        end
+        for m, hl in pairs(M._chestEsp) do
+            if not live[m] or not m.Parent then pcall(function() hl:Destroy() end); M._chestEsp[m] = nil end
         end
     end)
 end
@@ -383,7 +380,6 @@ function M.init(Core, UI)
 
     local fp = UI.page("Fruits")
     UI.section(fp, "WORLD FRUITS")
-    UI.toggle(fp, "Fruit ESP", "Highlight fruits on the ground", false, function(s) M.setFruitESP(s) end)
     UI.toggle(fp, "Grab Fruit", "Pick up the nearest ground fruit", false, function(s) M.setCollect(s) end)
     UI.toggle(fp, "Fruit Store", "Auto-store fruits in your bar", false, function(s) M.setStore(s) end)
 
@@ -402,10 +398,12 @@ function M.init(Core, UI)
     UI.button(fp, "Awaken all abilities", "Buy every awakening for your held fruit (uses fragments)", function() M.awakenAll() end)
     UI.button(fp, "Awaken menu", "Open the awakening menu (full awaken needs a raid)", function() M.openAwakening() end)
 
-    local mp = UI.page("Farm")
-    UI.section(mp, "CHESTS")
-    UI.toggle(mp, "Chest ESP", "Highlight chests on the map", false, function(s) M.setChestESP(s) end)
-    UI.toggle(mp, "Auto collect chests", "Teleport chest to chest (nearest first)", false, function(s) M.setChestFarm(s) end)
+    local espPage = UI.page("ESP")
+    if espPage then
+        UI.section(espPage, "WORLD OBJECTS")
+        UI.toggle(espPage, "Fruit ESP", "Highlight fruits on the ground", false, function(s) M.setFruitESP(s) end)
+        UI.toggle(espPage, "Chest ESP", "Highlight chests on the map", false, function(s) M.setChestESP(s) end)
+    end
 
     Core.register("fruits", M)
     return M

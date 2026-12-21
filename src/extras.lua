@@ -30,39 +30,47 @@ end
 
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
-    local eventsPage = UI.page("Events")
-    if not eventsPage then return M end
-    local page = UI.group(eventsPage, "Sea3")
+    local raidPage = UI.page("Raid")
+    if raidPage then
+        local rg = UI.group(raidPage, "Sea3")
+        UI.section(rg, "RACE V4")
+        UI.button(rg, "Check V4 progress", "Show your Race V4 progress", function()
+            local ok, v = call("RaceV4Progress", "Check")
+            UI.notify(ok and ("V4 progress: " .. tostring(v)) or "Race remote error")
+        end)
+        UI.button(rg, "V4 trial teleport", "Teleport to your Race V4 trial", function() call("RaceV4Progress", "Teleport") end)
+        UI.button(rg, "Upgrade / Awaken race", "Buy the next race upgrade (V2/V3)", function()
+            call("UpgradeRace", "Buy", 2); UI.notify("Race upgrade requested")
+        end)
+        UI.button(rg, "Reroll race", "Reroll your race (needs a reroll item)", function()
+            call("RerollRace"); UI.notify("Race reroll requested")
+        end)
+    end
 
-    UI.section(page, "RACE V4")
-    UI.button(page, "Check V4 progress", "Show your Race V4 progress", function()
-        local ok, v = call("RaceV4Progress", "Check")
-        UI.notify(ok and ("V4 progress: " .. tostring(v)) or "Race remote error")
-    end)
-    UI.button(page, "V4 trial teleport", "Teleport to your Race V4 trial", function() call("RaceV4Progress", "Teleport") end)
-    UI.button(page, "Upgrade / Awaken race", "Buy the next race upgrade (V2/V3)", function()
-        call("UpgradeRace", "Buy", 2); UI.notify("Race upgrade requested")
-    end)
-    UI.button(page, "Reroll race", "Reroll your race (needs a reroll item)", function()
-        call("RerollRace"); UI.notify("Race reroll requested")
-    end)
-
-    UI.section(page, "SPECIAL BOSSES")
-    UI.button(page, "Spawn Cake Prince", "Summon the Cake Prince boss", function()
-        local ok = call("CakePrinceSpawner", true)
-        UI.notify(ok and "Cake Prince summoned" or "Cake Prince error")
-    end)
-    UI.toggle(page, "Auto Cake Prince", "Summon Cake Prince then farm it", false, function(s)
-        if s then call("CakePrinceSpawner", true); task.wait(0.5); if not farmBoss("Cake Prince") then UI.notify("Cake Prince not in boss list") end
-        else local farm = Core.modules.farm; if farm then farm.setBossFarm(false) end end
-    end)
-    UI.button(page, "Talk to Indra", "Trigger rip_indra (raid boss)", function()
-        call("IndraTalk"); UI.notify("Indra triggered")
-    end)
-    UI.toggle(page, "Auto Rip Indra", "Talk to Indra then farm rip_indra", false, function(s)
-        if s then call("IndraTalk"); task.wait(0.5); if not farmBoss("rip_indra") then UI.notify("rip_indra not in boss list") end
-        else local farm = Core.modules.farm; if farm then farm.setBossFarm(false) end end
-    end)
+    local seaPage = UI.page("Sea Event")
+    if seaPage then
+        local sg = UI.group(seaPage, "Sea3")
+        UI.section(sg, "SPECIAL BOSSES")
+        UI.button(sg, "Spawn Cake Prince", "Summon the Cake Prince boss", function()
+            local ok = call("CakePrinceSpawner", true)
+            UI.notify(ok and "Cake Prince summoned" or "Cake Prince error")
+        end)
+        UI.toggle(sg, "Auto Cake Prince", "Summon Cake Prince then farm it", false, function(s)
+            local tp = Core.modules.teleport
+            if tp and tp.autoCancel then tp.autoCancel() end
+            if s then call("CakePrinceSpawner", true); task.wait(0.5); if not farmBoss("Cake Prince") then UI.notify("Cake Prince not in boss list") end
+            else local farm = Core.modules.farm; if farm then farm.setBossFarm(false) end end
+        end)
+        UI.button(sg, "Talk to Indra", "Trigger rip_indra (raid boss)", function()
+            call("IndraTalk"); UI.notify("Indra triggered")
+        end)
+        UI.toggle(sg, "Auto Rip Indra", "Talk to Indra then farm rip_indra", false, function(s)
+            local tp = Core.modules.teleport
+            if tp and tp.autoCancel then tp.autoCancel() end
+            if s then call("IndraTalk"); task.wait(0.5); if not farmBoss("rip_indra") then UI.notify("rip_indra not in boss list") end
+            else local farm = Core.modules.farm; if farm then farm.setBossFarm(false) end end
+        end)
+    end
 
     Core.register("extras", M)
     return M

@@ -58,10 +58,15 @@ local function remotes()
     return _remotes
 end
 function M.hakiLoop()
-    if M._hakiRunning or not M._core then return end
-    M._hakiRunning = true
-    M._core.spawn(function()
-        while M.config.ken or M.config.buso do
+    if not M._core then return end
+    if M.config.ken or M.config.buso then
+        M._hakiRunning = true
+        M._core.schedule("player.haki", 0.5, function()
+            if not (M.config.ken or M.config.buso) then
+                M._hakiRunning = false
+                M._core.cancelTask("player.haki")
+                return
+            end
             local ch = LP.Character
             local r = remotes()
             if ch and r then
@@ -76,10 +81,11 @@ function M.hakiLoop()
                     if cf then pcall(function() cf:InvokeServer("Buso") end) end
                 end
             end
-            task.wait(0.5)
-        end
+        end)
+    else
         M._hakiRunning = false
-    end)
+        M._core.cancelTask("player.haki")
+    end
 end
 function M.setKen(on)
     M.config.ken = on
@@ -120,10 +126,13 @@ function M.init(Core, UI)
         end)
     end))
 
-    local page = UI.page("Misc")
+    local espPage = UI.page("ESP")
+    if espPage then
+        UI.section(espPage, "PLAYERS")
+        UI.toggle(espPage, "Player ESP", "Highlight players and show distance", true, function(s) M.setESP(s) end)
+    end
 
-    UI.section(page, "PLAYER & ESP")
-    UI.toggle(page, "Player ESP", "Highlight players and show distance", true, function(s) M.setESP(s) end)
+    local page = UI.page("Settings")
 
     UI.section(page, "MOBILITY")
     UI.toggle(page, "NoClip", "Walk through walls", false, function(s) M.config.noclip = s end)

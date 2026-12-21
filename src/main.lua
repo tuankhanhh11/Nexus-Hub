@@ -13,14 +13,17 @@ local UI = genv.__BF_UI or require(script.Parent.ui)
 Core.register("ui", UI)
 UI.build(Core)
 local TABS = {
-    { "Home",   "Account, loadout and script status" },
-    { "Farm",   "Level, quests, boss, material, chests, stats" },
-    { "Combat", "Attack, aura, skills, aimbot, bounty" },
-    { "Fruits", "ESP, collect, store, dealer, gacha, awaken" },
-    { "Travel", "Islands, bosses, sea travel, waypoints" },
-    { "Shop",   "Swords, guns, styles, haki, legendary" },
-    { "Events", "Raids, sea events, race V4, special bosses" },
-    { "Misc",   "Player ESP, mobility, haki, config, logs" },
+    { "Home",      "Account, loadout and script status" },
+    { "Farm",      "Unified auto farm, quests, boss, material, bones, stats" },
+    { "Combat",    "Fast attack, kill aura and auto skills" },
+    { "PvP",       "Player combat, aimbot and auto bounty" },
+    { "Fruits",    "Grab, store, dealer, gacha and awakening" },
+    { "Raid",      "Auto raid and Race V4 trials" },
+    { "Sea Event", "Sea events, elite hunter, leviathan and raid bosses" },
+    { "ESP",       "Player, fruit and chest visuals" },
+    { "Travel",    "Islands, bosses, sea travel and waypoints" },
+    { "Shop",      "Swords, guns, styles, haki and legendary" },
+    { "Settings",  "Mobility, haki, tween, config and logs" },
 }
 for _, t in ipairs(TABS) do UI.addTab(t[1], t[2], t[3]) end
 
@@ -44,7 +47,7 @@ local Info = genv.__BF_INFO or require(script.Parent.info)
 Info.init(Core, UI)
 
 do
-    local page = UI.page("Misc")
+    local page = UI.page("Settings")
     UI.section(page, "CONFIG")
     local nameBox = UI.textbox(page, "Config name...")
     UI.button(page, "Save config", "Save current settings under this name", function()

@@ -155,8 +155,13 @@ local function setClearing(on)
 end
 
 function M.setAutoRaid(on)
+    local tp0 = M._core and M._core.modules.teleport
+    if tp0 and tp0.autoCancel then tp0.autoCancel() end
     M._raidOn = on and true or false
     M._raidGen = (M._raidGen or 0) + 1
+    if M._ui and M._ui.setStatus then
+        M._ui.setStatus(M._raidOn and ("RAID: " .. M.config.element:upper()) or "IDLE", M._raidOn)
+    end
     if not M._raidOn then
         M._raidClearInit = false
         local combat = M._core and M._core.modules.combat
@@ -269,30 +274,33 @@ function M.init(Core, UI)
         end))
     end
 
-    local page = UI.page("Events")
-    if not page then return M end
+    local raidPage = UI.page("Raid")
+    if raidPage then
+        local raidGroup = UI.group(raidPage, "Sea2,Sea3")
+        UI.section(raidGroup, "AUTO RAID")
+        UI.dropdown(raidGroup, "Raid element", "Microchip element (your fruit to awaken)", M.elements, function(s) M.config.element = s end)
+        UI.toggle(raidGroup, "Auto Raid", "Buy chip, start the raid, then clear all waves", false, function(s) M.setAutoRaid(s) end)
+        UI.button(raidGroup, "Check raid status", "Query the raid NPC", function() local v = M.raidCheck(); if M._ui then M._ui.notify("Raid check: " .. tostring(v)) end end)
+        local statFrame = UI.section(raidGroup, "Raid: idle")
+        M._statusLbl = statFrame and statFrame:FindFirstChildWhichIsA("TextLabel")
+        function M._status(t) if M._statusLbl then M._statusLbl.Text = t end end
+    end
 
-    local raidGroup = UI.group(page, "Sea2,Sea3")
-    UI.section(raidGroup, "AUTO RAID")
-    UI.dropdown(raidGroup, "Raid element", "Microchip element (your fruit to awaken)", M.elements, function(s) M.config.element = s end)
-    UI.toggle(raidGroup, "Auto Raid", "Buy chip, start the raid, then clear all waves", false, function(s) M.setAutoRaid(s) end)
-    UI.button(raidGroup, "Check raid status", "Query the raid NPC", function() local v = M.raidCheck(); if M._ui then M._ui.notify("Raid check: " .. tostring(v)) end end)
-    local statFrame = UI.section(raidGroup, "Raid: idle")
-    M._statusLbl = statFrame and statFrame:FindFirstChildWhichIsA("TextLabel")
-    function M._status(t) if M._statusLbl then M._statusLbl.Text = t end end
+    local page = UI.page("Sea Event")
+    if page then
+        UI.section(page, "SEA EVENTS")
+        UI.button(page, "Teleport to event", "Go to the active sea event", function() M.teleportEvent() end)
+        UI.button(page, "Pull nearby levers / prompts", "Fire ProximityPrompts within 60 studs", function() M.pullLevers() end)
+        UI.button(page, "Server hop", "Rejoin the game (find another server)", function() M.serverHop() end)
 
-    UI.section(page, "SEA EVENTS")
-    UI.button(page, "Teleport to event", "Go to the active sea event", function() M.teleportEvent() end)
-    UI.button(page, "Pull nearby levers / prompts", "Fire ProximityPrompts within 60 studs", function() M.pullLevers() end)
-    UI.button(page, "Server hop", "Rejoin the game (find another server)", function() M.serverHop() end)
+        local endGroup = UI.group(page, "Sea2,Sea3")
+        UI.section(endGroup, "ELITE HUNTER")
+        UI.button(endGroup, "Claim Elite Hunter", "Trigger the elite hunter reward/quest", function() M.eliteHunter() end)
+        UI.button(endGroup, "Elite progress", "Show elite hunter progress", function() M.eliteProgress() end)
 
-    local endGroup = UI.group(page, "Sea2,Sea3")
-    UI.section(endGroup, "ELITE HUNTER")
-    UI.button(endGroup, "Claim Elite Hunter", "Trigger the elite hunter reward/quest", function() M.eliteHunter() end)
-    UI.button(endGroup, "Elite progress", "Show elite hunter progress", function() M.eliteProgress() end)
-
-    UI.section(endGroup, "LEVIATHAN")
-    UI.button(endGroup, "Open Leviathan gate", "Open the leviathan gate (if active)", function() M.leviathanGate() end)
+        UI.section(endGroup, "LEVIATHAN")
+        UI.button(endGroup, "Open Leviathan gate", "Open the leviathan gate (if active)", function() M.leviathanGate() end)
+    end
 
     Core.register("events", M)
     return M

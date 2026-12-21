@@ -10,6 +10,7 @@ Core.logs = {}
 Core._conns = {}
 Core._threads = {}
 Core._threadSet = {}
+Core._tasks = {}
 Core._cleanups = {}
 Core.modules = {}
 
@@ -77,6 +78,33 @@ function Core.spawn(fn, ...)
     th = spawn(wrapped, ...)
     if not done and th and type(th) == "thread" then Core._threadSet[th] = true end
     return th
+end
+
+-- Keyed scheduler: guarantees at most one loop per key, catches errors, and prevents catch-up bursts.
+function Core.cancelTask(key)
+    local entry = Core._tasks[key]
+    if entry then
+        entry.active = false
+        Core._tasks[key] = nil
+    end
+end
+function Core.schedule(key, interval, fn)
+    Core.cancelTask(key)
+    local entry = { active = true }
+    Core._tasks[key] = entry
+    Core.spawn(function()
+        while entry.active do
+            local ok, err = pcall(fn)
+            if not ok then Core.warn("task", key, tostring(err)) end
+            if not entry.active then break end
+            local waitSec = (type(interval) == "function") and interval() or interval
+            waitSec = tonumber(waitSec) or 0.1
+            if waitSec < 0.02 then waitSec = 0.02 end
+            task.wait(waitSec)
+        end
+        if Core._tasks[key] == entry then Core._tasks[key] = nil end
+    end)
+    return entry
 end
 function Core.onCleanup(fn)
     Core._cleanups[#Core._cleanups + 1] = fn
@@ -172,6 +200,8 @@ function Core.unload()
         if type(m) == "table" and type(m.stop) == "function" then pcall(m.stop) end
     end
     for _, fn in ipairs(Core._cleanups) do pcall(fn) end
+    for _, entry in pairs(Core._tasks) do entry.active = false end
+    Core._tasks = {}
     for _, c in ipairs(Core._conns) do pcall(function() c:Disconnect() end) end
     for th in pairs(Core._threadSet) do if cancel then pcall(cancel, th) end end
     for _, th in ipairs(Core._threads) do if cancel then pcall(cancel, th) end end
@@ -202,8 +232,8 @@ return Core
 end)()
 
 genv.__BF_UI = (function()
--- UI: Obsidian-Cyan top-nav HUD with card rows, direction-locked sliders,
--- swipe-safe tap recognition (multi-touch aware), sea-aware groups, and floating toggle.
+-- UI: Midnight-Violet Bento Command Deck with bottom thumb-zone navigation dock,
+-- inset-safe floating toggle (zero drag jump), segmented controls, hero actions, and swipe-safe gestures.
 local UIS = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
 local TweenService = game:GetService("TweenService")
@@ -213,7 +243,6 @@ UI.tabs = {}
 UI._tabOrder = {}
 UI._current = nil
 UI._controls = {}
-UI._searchQ = ""
 UI._currentSea = "Sea1"
 UI._seaHooks = {}
 UI._pendingDefaults = {}
@@ -222,31 +251,35 @@ UI._activeSlider = nil
 UI._activeTap = nil
 
 local MAX_TOASTS = 4
-local BASE_W, BASE_H = 500, 336
-local HEAD_H, NAV_H = 38, 34
-local FAB_SIZE = 42
-local FAB_MARGIN = 4
+local BASE_W, BASE_H = 528, 348
+local HEAD_H, DOCK_H = 38, 40
+local FAB_SIZE = 44
+local FAB_MARGIN = 6
 local DRAG_THRESHOLD = 6
 local TAP_SLOP = 8
 local SLIDER_SLOP = 6
 
-local TI_FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-local TI_SWITCH = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local TI_FAST = TweenInfo.new(0.11, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local TI_SWITCH = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 
+-- Palette grounded in Midnight Violet Bento dashboard tokens
 local C = {
-    bg          = Color3.fromRGB(14, 17, 23),
-    bar         = Color3.fromRGB(22, 27, 34),
-    card        = Color3.fromRGB(28, 34, 45),
-    cardPress   = Color3.fromRGB(39, 49, 65),
-    control     = Color3.fromRGB(36, 43, 56),
-    controlHot  = Color3.fromRGB(48, 59, 77),
-    border      = Color3.fromRGB(46, 55, 71),
-    accent      = Color3.fromRGB(56, 189, 248),
-    accentSoft  = Color3.fromRGB(12, 74, 110),
+    bg          = Color3.fromRGB(13, 13, 31),     -- deep midnight shell
+    bar         = Color3.fromRGB(20, 19, 43),     -- command header & bottom dock
+    card        = Color3.fromRGB(28, 26, 54),     -- bento card surface
+    cardPress   = Color3.fromRGB(40, 36, 76),     -- pressed card tint
+    control     = Color3.fromRGB(39, 36, 68),     -- pill/track surface
+    controlHot  = Color3.fromRGB(54, 49, 92),
+    border      = Color3.fromRGB(61, 52, 112),    -- crisp violet outline
+    primary     = Color3.fromRGB(124, 58, 237),   -- electric violet
+    primarySoft = Color3.fromRGB(50, 29, 94),
+    secondary   = Color3.fromRGB(167, 139, 250),  -- soft lavender
+    emerald     = Color3.fromRGB(16, 185, 129),   -- start / active status
+    emeraldSoft = Color3.fromRGB(14, 56, 48),
+    rose        = Color3.fromRGB(244, 63, 94),    -- stop / danger / close
+    roseSoft    = Color3.fromRGB(76, 20, 36),
     text        = Color3.fromRGB(241, 245, 249),
-    dim         = Color3.fromRGB(148, 163, 184),
-    danger      = Color3.fromRGB(244, 63, 94),
-    dangerSoft  = Color3.fromRGB(76, 20, 34),
+    dim         = Color3.fromRGB(154, 160, 191),
 }
 local TOGGLE_KEY = Enum.KeyCode.RightShift
 
@@ -262,9 +295,9 @@ local function seaMatches(tag, sea)
 end
 
 local function seaLabel(sea)
-    if sea == "Sea3" then return "SEA 3" end
-    if sea == "Sea2" then return "SEA 2" end
-    return "SEA 1"
+    if sea == "Sea3" then return "S3" end
+    if sea == "Sea2" then return "S2" end
+    return "S1"
 end
 
 local function findScroller(inst)
@@ -306,7 +339,7 @@ local function new(class, props, parent)
     o.Parent = parent
     return o
 end
-local function corner(o, r) new("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o) end
+local function corner(o, r) new("UICorner", { CornerRadius = UDim.new(0, r or 10) }, o) end
 local function stroke(o, color, thickness, transparency)
     return new("UIStroke", {
         Color = color or C.border,
@@ -325,7 +358,6 @@ local function inputMatches(state, i, isEnd)
     return i == state.input
 end
 
--- Swipe-safe tap binder: cancels tap when finger moves >= TAP_SLOP so scrolling never clicks by mistake.
 local function bindTap(target, onTap, onPress)
     local conn = target.InputBegan:Connect(function(i)
         local isMouse = (i.UserInputType == Enum.UserInputType.MouseButton1)
@@ -367,6 +399,18 @@ local function cancelActiveGestures()
     UI._draggingHeader, UI._draggingFab = nil, nil
 end
 
+function UI.setStatus(text, active)
+    if not UI._statusLbl then return end
+    UI._statusLbl.Text = tostring(text or "IDLE")
+    tw(UI._statusLbl, TI_FAST, { TextColor3 = active and C.emerald or C.dim })
+    if UI._statusPill then
+        tw(UI._statusPill, TI_FAST, { BackgroundColor3 = active and C.emeraldSoft or C.card })
+    end
+    if UI._statusDot then
+        tw(UI._statusDot, TI_FAST, { BackgroundColor3 = active and C.emerald or C.dim })
+    end
+end
+
 function UI.build(Core)
     local host = (gethui and gethui()) or game:GetService("CoreGui")
     local gui = new("ScreenGui", {
@@ -376,27 +420,26 @@ function UI.build(Core)
     UI.gui, UI._core = gui, Core
     Core.onCleanup(function() cancelActiveGestures(); gui:Destroy() end)
 
-    -- Main HUD window (starts hidden; toggled independently by ToggleFAB or RightShift)
     local root = new("Frame", {
         Name = "Root", Visible = false, Size = UDim2.fromOffset(BASE_W, BASE_H),
         Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = Vector2.new(0.5, 0.5),
         BackgroundColor3 = C.bg, BorderSizePixel = 0,
     }, gui)
     corner(root, 14)
-    stroke(root, C.border, 1, 0.15)
+    stroke(root, C.border, 1.2, 0.1)
     local uiScale = new("UIScale", { Scale = 1 }, root)
     UI.root = root
 
-    -- Independent floating rounded-square toggle button
+    -- Floating toggle button (uses Position offsets directly — zero GuiInset jump!)
     local fab = new("Frame", {
         Name = "ToggleFAB", Size = UDim2.fromOffset(FAB_SIZE, FAB_SIZE),
-        Position = UDim2.new(0, 14, 0, 74), AnchorPoint = Vector2.new(0, 0),
+        Position = UDim2.fromOffset(14, 74), AnchorPoint = Vector2.new(0, 0),
         BackgroundColor3 = C.bg, BorderSizePixel = 0, ZIndex = 30,
     }, gui)
-    corner(fab, 13)
+    corner(fab, 14)
     local fabStroke = stroke(fab, C.border, 1.5, 0.05)
     local fabLabel = new("TextLabel", {
-        Text = "NH", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.dim,
+        Text = "NX", Font = Enum.Font.GothamBlack, TextSize = 13, TextColor3 = C.secondary,
         BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 31,
     }, fab)
     local fabDot = new("Frame", {
@@ -417,8 +460,6 @@ function UI.build(Core)
         return (ok and top and top.Y) or 36
     end
     local function fabDims()
-        local abs = fab.AbsoluteSize
-        if abs.X > 1 and abs.Y > 1 then return abs.X, abs.Y end
         local sz = FAB_SIZE * fabScale.Scale
         return sz, sz
     end
@@ -447,13 +488,12 @@ function UI.build(Core)
     end
     local function applyScale()
         local vp = viewport()
-        local s = math.clamp(math.min((vp.X * 0.92) / BASE_W, (vp.Y * 0.88) / BASE_H), 0.72, 1)
+        local s = math.clamp(math.min((vp.X * 0.94) / BASE_W, (vp.Y * 0.90) / BASE_H), 0.72, 1)
         uiScale.Scale = s
         fabScale.Scale = math.clamp(s + 0.08, 0.88, 1)
         if root.Visible then root.Position = clampRootPos(root.Position) end
         if fabUserPlaced then
-            local fx, fy = fab.AbsolutePosition.X, fab.AbsolutePosition.Y
-            local cx, cy = clampFabPos(fx, fy)
+            local cx, cy = clampFabPos(fab.Position.X.Offset, fab.Position.Y.Offset)
             fab.Position = UDim2.fromOffset(cx, cy)
         else
             placeDefaultFab()
@@ -464,9 +504,7 @@ function UI.build(Core)
     local function bindCamera()
         if camConn then pcall(function() camConn:Disconnect() end); camConn = nil end
         local cam = workspace.CurrentCamera
-        if cam then
-            camConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(applyScale)
-        end
+        if cam then camConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(applyScale) end
         applyScale()
     end
     bindCamera()
@@ -476,16 +514,16 @@ function UI.build(Core)
     local function setMenuVisible(on)
         if not on then cancelActiveGestures() end
         root.Visible = on
-        tw(fabStroke, TI_FAST, { Color = on and C.accent or C.border })
-        tw(fabLabel, TI_FAST, { TextColor3 = on and C.text or C.dim })
-        tw(fabDot, TI_FAST, { BackgroundColor3 = on and C.accent or C.dim })
-        tw(fab, TI_FAST, { BackgroundTransparency = on and 0 or 0.12 })
+        tw(fabStroke, TI_FAST, { Color = on and C.primary or C.border })
+        tw(fabLabel, TI_FAST, { TextColor3 = on and C.text or C.secondary })
+        tw(fabDot, TI_FAST, { BackgroundColor3 = on and C.emerald or C.dim })
+        tw(fab, TI_FAST, { BackgroundTransparency = on and 0 or 0.1 })
         if on then root.Position = clampRootPos(root.Position) end
     end
     UI.setVisible = setMenuVisible
     setMenuVisible(false)
 
-    -- Header bar: brand + live Sea badge + inline search + window buttons
+    -- Top Command Bar
     local header = new("Frame", {
         Name = "Header", Size = UDim2.new(1, 0, 0, HEAD_H),
         BackgroundColor3 = C.bar, BorderSizePixel = 0,
@@ -497,101 +535,108 @@ function UI.build(Core)
     }, header)
     new("Frame", {
         Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1),
-        BackgroundColor3 = C.border, BorderSizePixel = 0, BackgroundTransparency = 0.3,
+        BackgroundColor3 = C.border, BorderSizePixel = 0, BackgroundTransparency = 0.25,
     }, header)
 
-    local brandMark = new("Frame", {
-        Size = UDim2.fromOffset(8, 8), Position = UDim2.new(0, 14, 0.5, -4),
-        BackgroundColor3 = C.accent, BorderSizePixel = 0, Rotation = 45,
+    local brandPill = new("Frame", {
+        Size = UDim2.fromOffset(22, 22), Position = UDim2.new(0, 10, 0.5, -11),
+        BackgroundColor3 = C.primary, BorderSizePixel = 0,
     }, header)
-    corner(brandMark, 2)
+    corner(brandPill, 7)
     new("TextLabel", {
-        Text = "Nexus Hub", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.text,
+        Text = "N", Font = Enum.Font.GothamBlack, TextSize = 12, TextColor3 = C.text,
+        BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
+    }, brandPill)
+    new("TextLabel", {
+        Text = "NEXUS", Font = Enum.Font.GothamBlack, TextSize = 13, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
-        Size = UDim2.fromOffset(82, HEAD_H), Position = UDim2.fromOffset(29, 0),
+        Size = UDim2.fromOffset(58, HEAD_H), Position = UDim2.fromOffset(38, 0),
     }, header)
 
     local seaPill = new("Frame", {
-        Size = UDim2.fromOffset(48, 18), Position = UDim2.new(0, 110, 0.5, -9),
-        BackgroundColor3 = C.accentSoft, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(28, 18), Position = UDim2.new(0, 94, 0.5, -9),
+        BackgroundColor3 = C.primarySoft, BorderSizePixel = 0,
     }, header)
     corner(seaPill, 6)
-    local seaLbl = new("TextLabel", {
-        Text = seaLabel(UI._currentSea), Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = C.accent,
+    stroke(seaPill, C.primary, 1, 0.45)
+    UI._seaBadge = new("TextLabel", {
+        Text = seaLabel(UI._currentSea), Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = C.secondary,
         BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
     }, seaPill)
-    UI._seaBadge = seaLbl
 
-    local searchWrap = new("Frame", {
+    -- Live activity status pill
+    local statusPill = new("Frame", {
+        Size = UDim2.fromOffset(146, 20), Position = UDim2.new(0, 130, 0.5, -10),
         BackgroundColor3 = C.card, BorderSizePixel = 0,
-        Size = UDim2.fromOffset(118, 22), Position = UDim2.new(1, -184, 0.5, -11),
     }, header)
-    corner(searchWrap, 7)
-    local searchStroke = stroke(searchWrap, C.border, 1, 0.35)
-    local search = new("TextBox", {
-        PlaceholderText = "Find tab...", Text = "", ClearTextOnFocus = false,
-        Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.text, PlaceholderColor3 = C.dim,
-        BackgroundTransparency = 1, TextXAlignment = Enum.TextXAlignment.Left,
-        Size = UDim2.new(1, -14, 1, 0), Position = UDim2.fromOffset(7, 0),
-    }, searchWrap)
-    Core.track(search.Focused:Connect(function() tw(searchStroke, TI_FAST, { Color = C.accent, Transparency = 0.1 }) end))
-    Core.track(search.FocusLost:Connect(function() tw(searchStroke, TI_FAST, { Color = C.border, Transparency = 0.35 }) end))
+    corner(statusPill, 10)
+    stroke(statusPill, C.border, 1, 0.35)
+    local statusDot = new("Frame", {
+        Size = UDim2.fromOffset(6, 6), Position = UDim2.new(0, 8, 0.5, -3),
+        BackgroundColor3 = C.dim, BorderSizePixel = 0,
+    }, statusPill)
+    corner(statusDot, 3)
+    local statusLbl = new("TextLabel", {
+        Text = "IDLE", Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = C.dim,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+        BackgroundTransparency = 1, Size = UDim2.new(1, -22, 1, 0), Position = UDim2.fromOffset(19, 0),
+    }, statusPill)
+    UI._statusPill, UI._statusDot, UI._statusLbl = statusPill, statusDot, statusLbl
 
     local function headBtn(txt, color, pressBg, xOff, onTap)
         local b = new("TextButton", {
             Text = txt, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = color,
             AutoButtonColor = false, BackgroundColor3 = C.card, BorderSizePixel = 0,
-            Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, xOff, 0.5, -12),
+            Size = UDim2.fromOffset(26, 24), Position = UDim2.new(1, xOff, 0.5, -12),
         }, header)
         corner(b, 7)
-        bindTap(b, onTap, function(down)
-            tw(b, TI_FAST, { BackgroundColor3 = down and pressBg or C.card })
-        end)
-        bindHover(b, function(hov)
-            tw(b, TI_FAST, { BackgroundColor3 = hov and C.controlHot or C.card })
-        end)
+        bindTap(b, onTap, function(down) tw(b, TI_FAST, { BackgroundColor3 = down and pressBg or C.card }) end)
+        bindHover(b, function(hov) tw(b, TI_FAST, { BackgroundColor3 = hov and C.controlHot or C.card }) end)
         return b
     end
-    headBtn("–", C.dim, C.controlHot, -58, function() setMenuVisible(false) end)
-    headBtn("×", C.danger, C.dangerSoft, -30, function() Core.unload() end)
+    headBtn("–", C.dim, C.controlHot, -62, function() setMenuVisible(false) end)
+    headBtn("×", C.rose, C.roseSoft, -32, function() Core.unload() end)
 
-    -- Horizontal scrollable category pill rail
-    local navWrap = new("Frame", {
-        Name = "Nav", Size = UDim2.new(1, 0, 0, NAV_H), Position = UDim2.fromOffset(0, HEAD_H),
+    -- Main full-width bento content container
+    local content = new("Frame", {
+        Name = "Content",
+        Size = UDim2.new(1, 0, 1, -(HEAD_H + DOCK_H)),
+        Position = UDim2.fromOffset(0, HEAD_H),
+        BackgroundTransparency = 1, ClipsDescendants = true,
+    }, root)
+    UI._pages = content
+
+    -- Bottom thumb-zone navigation dock
+    local dock = new("Frame", {
+        Name = "Dock", Size = UDim2.new(1, 0, 0, DOCK_H),
+        Position = UDim2.new(0, 0, 1, -DOCK_H),
         BackgroundColor3 = C.bar, BorderSizePixel = 0,
     }, root)
+    corner(dock, 14)
     new("Frame", {
-        Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1),
+        Size = UDim2.new(1, 0, 0, 14), Position = UDim2.new(0, 0, 0, 0),
+        BackgroundColor3 = C.bar, BorderSizePixel = 0,
+    }, dock)
+    new("Frame", {
+        Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 0, 0),
         BackgroundColor3 = C.border, BorderSizePixel = 0, BackgroundTransparency = 0.25,
-    }, navWrap)
+    }, dock)
     local tabList = new("ScrollingFrame", {
         BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0,
         ScrollingDirection = Enum.ScrollingDirection.X,
         Size = UDim2.new(1, 0, 1, 0),
         CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.X,
-    }, navWrap)
+    }, dock)
     new("UIListLayout", {
         FillDirection = Enum.FillDirection.Horizontal,
         VerticalAlignment = Enum.VerticalAlignment.Center,
-        Padding = UDim.new(0, 5),
+        Padding = UDim.new(0, 4),
         SortOrder = Enum.SortOrder.LayoutOrder,
     }, tabList)
-    new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, tabList)
+    new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, tabList)
     UI._tabList = tabList
 
-    -- Full-width page container
-    local content = new("Frame", {
-        Name = "Content", Size = UDim2.new(1, 0, 1, -(HEAD_H + NAV_H)), Position = UDim2.fromOffset(0, HEAD_H + NAV_H),
-        BackgroundTransparency = 1, ClipsDescendants = true,
-    }, root)
-    UI._pages = content
-
-    Core.track(search:GetPropertyChangedSignal("Text"):Connect(function()
-        UI._searchQ = search.Text:lower()
-        UI.refreshTabs()
-    end))
-
-    -- Single shared multi-touch-aware gesture dispatcher for header drag, FAB tap/drag, taps, and sliders
+    -- Single shared gesture dispatcher (multi-touch isolated; FAB reads Position directly)
     Core.track(header.InputBegan:Connect(function(i)
         local isMouse = (i.UserInputType == Enum.UserInputType.MouseButton1)
         local isTouch = (i.UserInputType == Enum.UserInputType.Touch)
@@ -604,7 +649,12 @@ function UI.build(Core)
         local isTouch = (i.UserInputType == Enum.UserInputType.Touch)
         if not (isMouse or isTouch) then return end
         if UI._draggingFab or UI._activeSlider then return end
-        UI._draggingFab = { input = i, isMouse = isMouse, moved = false, start = i.Position, origin = fab.AbsolutePosition }
+        UI._draggingFab = {
+            input = i, isMouse = isMouse, moved = false,
+            start = i.Position,
+            originX = fab.Position.X.Offset,
+            originY = fab.Position.Y.Offset,
+        }
         tw(fab, TI_FAST, { BackgroundColor3 = C.card })
     end))
     Core.track(UIS.InputChanged:Connect(function(i)
@@ -626,7 +676,7 @@ function UI.build(Core)
                 fabUserPlaced = true
             end
             if fd.moved then
-                local nx, ny = clampFabPos(fd.origin.X + dx, fd.origin.Y + dy)
+                local nx, ny = clampFabPos(fd.originX + dx, fd.originY + dy)
                 fab.Position = UDim2.fromOffset(nx, ny)
             end
         end
@@ -652,7 +702,6 @@ function UI.build(Core)
                         if sl.onDragState then sl.onDragState(true) end
                         sl.setFromX(i.Position.X)
                     else
-                        -- Vertical gesture = user is scrolling the page; cancel slider without mutating value
                         UI._activeSlider = nil
                         return
                     end
@@ -676,9 +725,7 @@ function UI.build(Core)
         end
 
         local hd = UI._draggingHeader
-        if hd and inputMatches(hd, i, true) then
-            UI._draggingHeader = nil
-        end
+        if hd and inputMatches(hd, i, true) then UI._draggingHeader = nil end
 
         local tap = UI._activeTap
         if tap and inputMatches(tap, i, true) then
@@ -715,14 +762,14 @@ function UI.addTab(name, desc, sea)
 
     local btn = new("TextButton", {
         Name = name, Text = name, AutoButtonColor = false, LayoutOrder = order,
-        Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.dim,
-        BackgroundColor3 = C.card, BackgroundTransparency = 0.65, BorderSizePixel = 0,
-        AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 24),
+        Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.dim,
+        BackgroundColor3 = C.card, BackgroundTransparency = 0.7, BorderSizePixel = 0,
+        AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 26),
         Visible = seaMatches(sea, UI._currentSea),
     }, UI._tabList)
     corner(btn, 8)
-    new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, btn)
-    local bStroke = stroke(btn, C.accent, 1, 1)
+    new("UIPadding", { PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9) }, btn)
+    local bStroke = stroke(btn, C.primary, 1, 1)
 
     local page = new("ScrollingFrame", {
         Name = name, Visible = false, BackgroundTransparency = 1, BorderSizePixel = 0,
@@ -730,7 +777,7 @@ function UI.addTab(name, desc, sea)
         AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 3,
         ScrollBarImageColor3 = C.border,
     }, UI._pages)
-    new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+    new("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, page)
     new("UIPadding", {
         PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 10),
         PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
@@ -738,7 +785,7 @@ function UI.addTab(name, desc, sea)
 
     bindTap(btn, function() UI.select(name) end, function(down)
         if UI._current ~= name then
-            tw(btn, TI_FAST, { BackgroundTransparency = down and 0.15 or 0.65 })
+            tw(btn, TI_FAST, { BackgroundTransparency = down and 0.15 or 0.7 })
         end
     end)
     UI.tabs[name] = { button = btn, stroke = bStroke, page = page, sea = sea, desc = desc }
@@ -748,7 +795,6 @@ end
 
 function UI.page(name) local t = UI.tabs[name]; return t and t.page end
 
--- Sea-aware container: controls placed inside show only when the detected sea matches `seaTag`.
 function UI.group(page, seaTag)
     local g = new("Frame", {
         Name = page.Name .. ":" .. tostring(seaTag),
@@ -757,26 +803,9 @@ function UI.group(page, seaTag)
         AutomaticSize = Enum.AutomaticSize.Y,
         Visible = seaMatches(seaTag, UI._currentSea),
     }, page)
-    new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, g)
+    new("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, g)
     UI.onSea(function(sea) g.Visible = seaMatches(seaTag, sea) end)
     return g
-end
-
-function UI.refreshTabs()
-    local firstVisible
-    for _, name in ipairs(UI._tabOrder) do
-        local t = UI.tabs[name]
-        if t then
-            local seaOk = seaMatches(t.sea, UI._currentSea)
-            local q = UI._searchQ
-            local sOk = q == "" or (name:lower():find(q, 1, true) ~= nil)
-                or (t.desc and t.desc:lower():find(q, 1, true) ~= nil)
-            t.button.Visible = seaOk and sOk
-            if seaOk and sOk and not firstVisible then firstVisible = name end
-        end
-    end
-    local cur = UI.tabs[UI._current]
-    if firstVisible and (not cur or not cur.button.Visible) then UI.select(firstVisible) end
 end
 
 function UI.onSea(fn)
@@ -788,7 +817,6 @@ function UI.setSea(sea)
     if sea and sea ~= UI._currentSea then
         UI._currentSea = sea
         if UI._seaBadge then UI._seaBadge.Text = seaLabel(sea) end
-        UI.refreshTabs()
         for _, fn in ipairs(UI._seaHooks) do pcall(fn, sea) end
     end
 end
@@ -799,11 +827,11 @@ function UI.select(name)
         local on = (n == name)
         t.page.Visible = on
         tw(t.button, TI_FAST, {
-            BackgroundColor3 = on and C.accentSoft or C.card,
-            BackgroundTransparency = on and 0 or 0.65,
+            BackgroundColor3 = on and C.primary or C.card,
+            BackgroundTransparency = on and 0 or 0.7,
             TextColor3 = on and C.text or C.dim,
         })
-        tw(t.stroke, TI_FAST, { Transparency = on and 0.15 or 1 })
+        tw(t.stroke, TI_FAST, { Transparency = on and 0.2 or 1 })
     end
     UI._current = name
 end
@@ -814,8 +842,8 @@ local function cardBase(page, h, title, desc, rightPad)
         BackgroundColor3 = C.card, BorderSizePixel = 0,
         Size = UDim2.new(1, 0, 0, h or 38),
     }, page)
-    corner(f, 8)
-    local fStroke = stroke(f, C.border, 1, 0.45)
+    corner(f, 9)
+    local fStroke = stroke(f, C.border, 1, 0.35)
     new("TextLabel", {
         Name = "Title", Text = title or "", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd,
@@ -832,40 +860,149 @@ local function cardBase(page, h, title, desc, rightPad)
 end
 
 function UI.section(page, title)
-    local f = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 20) }, page)
-    local bar = new("Frame", {
-        BackgroundColor3 = C.accent, BorderSizePixel = 0,
-        Size = UDim2.fromOffset(3, 10), Position = UDim2.new(0, 2, 1, -12),
+    local f = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 18) }, page)
+    local dot = new("Frame", {
+        BackgroundColor3 = C.secondary, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(6, 6), Position = UDim2.new(0, 2, 1, -9), Rotation = 45,
     }, f)
-    corner(bar, 2)
+    corner(dot, 1)
     new("TextLabel", {
-        Text = title, Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.dim,
+        Text = title, Font = Enum.Font.GothamBlack, TextSize = 9, TextColor3 = C.secondary,
         TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Bottom,
-        BackgroundTransparency = 1, Size = UDim2.new(1, -12, 1, -2), Position = UDim2.fromOffset(10, 0),
+        BackgroundTransparency = 1, Size = UDim2.new(1, -16, 1, -2), Position = UDim2.fromOffset(13, 0),
     }, f)
     return f
 end
 
+-- Bold hero action card (e.g., Start Farming / Stop Farming)
+function UI.primaryAction(page, startText, stopText, desc, cb)
+    local f = new("Frame", {
+        BackgroundColor3 = C.emeraldSoft, BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 44),
+    }, page)
+    corner(f, 10)
+    local fStroke = stroke(f, C.emerald, 1.3, 0.15)
+    local titleLbl = new("TextLabel", {
+        Text = startText, Font = Enum.Font.GothamBlack, TextSize = 13, TextColor3 = C.emerald,
+        TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
+        Size = UDim2.new(1, -60, 0, 17), Position = UDim2.fromOffset(12, 6),
+    }, f)
+    local descLbl = new("TextLabel", {
+        Text = desc or "", Font = Enum.Font.Gotham, TextSize = 9, TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+        BackgroundTransparency = 1, Size = UDim2.new(1, -60, 0, 13), Position = UDim2.fromOffset(12, 24),
+    }, f)
+    local badge = new("TextLabel", {
+        Text = "▶", Font = Enum.Font.GothamBlack, TextSize = 13, TextColor3 = C.text,
+        BackgroundColor3 = C.emerald, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(30, 26), Position = UDim2.new(1, -40, 0.5, -13),
+    }, f)
+    corner(badge, 7)
+    local hit = new("TextButton", {
+        Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 1, 0), ZIndex = 3,
+    }, f)
+
+    local active = false
+    local api = {}
+    function api.SetActive(on, subText)
+        active = on and true or false
+        titleLbl.Text = active and stopText or startText
+        if subText then descLbl.Text = subText end
+        badge.Text = active and "■" or "▶"
+        tw(f, TI_SWITCH, { BackgroundColor3 = active and C.roseSoft or C.emeraldSoft })
+        tw(fStroke, TI_SWITCH, { Color = active and C.rose or C.emerald })
+        tw(titleLbl, TI_SWITCH, { TextColor3 = active and C.rose or C.emerald })
+        tw(badge, TI_SWITCH, { BackgroundColor3 = active and C.rose or C.emerald })
+    end
+    function api.IsActive() return active end
+    bindTap(hit, function() if cb then cb(not active) end end, function(down)
+        tw(f, TI_FAST, { BackgroundTransparency = down and 0.15 or 0 })
+    end)
+    return api
+end
+
+-- Segmented horizontal selector bar (used for Fast Attack 4 modes, Weapon Farm, etc.)
+function UI.segmented(page, title, options, default, cb)
+    local f = new("Frame", {
+        BackgroundColor3 = C.card, BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 56),
+    }, page)
+    corner(f, 9)
+    stroke(f, C.border, 1, 0.35)
+    new("TextLabel", {
+        Name = "Title", Text = title or "", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
+        Size = UDim2.new(1, -20, 0, 14), Position = UDim2.fromOffset(10, 5),
+    }, f)
+    local bar = new("Frame", {
+        BackgroundColor3 = C.bar, BorderSizePixel = 0,
+        Size = UDim2.new(1, -20, 0, 26), Position = UDim2.fromOffset(10, 23),
+    }, f)
+    corner(bar, 7)
+    new("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 2), PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 2) }, bar)
+
+    local count = #options
+    local current = default or options[1]
+    local btns = {}
+    local api = {}
+    local function paint(instant)
+        for opt, b in pairs(btns) do
+            local sel = (opt == current)
+            local bg = sel and C.primary or C.bar
+            local tc = sel and C.text or C.dim
+            if instant then
+                b.BackgroundColor3 = bg
+                b.BackgroundTransparency = sel and 0 or 1
+                b.TextColor3 = tc
+            else
+                tw(b, TI_SWITCH, { BackgroundColor3 = bg, BackgroundTransparency = sel and 0 or 1, TextColor3 = tc })
+            end
+        end
+    end
+    function api.Set(opt)
+        current = opt
+        paint(false)
+        if cb then cb(opt) end
+    end
+    function api.Get() return current end
+
+    for i, opt in ipairs(options) do
+        local b = new("TextButton", {
+            Text = opt, AutoButtonColor = false,
+            Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.dim,
+            BackgroundColor3 = C.bar, BackgroundTransparency = 1, BorderSizePixel = 0,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            Size = UDim2.new(1 / count, -2, 1, 0),
+            Position = UDim2.new((i - 1) / count, 1, 0, 0),
+        }, bar)
+        corner(b, 5)
+        btns[opt] = b
+        bindTap(b, function() api.Set(opt) end, function(down)
+            if opt ~= current then tw(b, TI_FAST, { BackgroundTransparency = down and 0.45 or 1 }) end
+        end)
+    end
+    paint(true)
+    register(page, title, api)
+    return api
+end
+
 function UI.button(page, title, desc, cb)
-    local f, fStroke = cardBase(page, 38, title, desc, 34)
+    local f, fStroke = cardBase(page, 38, title, desc, 36)
     local chev = new("TextLabel", {
-        Text = "›", Font = Enum.Font.GothamBold, TextSize = 17, TextColor3 = C.accent,
+        Text = "›", Font = Enum.Font.GothamBold, TextSize = 17, TextColor3 = C.secondary,
         BackgroundTransparency = 1, Size = UDim2.fromOffset(20, 38), Position = UDim2.new(1, -24, 0, 0),
     }, f)
     local hit = new("TextButton", {
         Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
         Size = UDim2.new(1, 0, 1, 0), ZIndex = 3,
     }, f)
-    bindTap(hit, function()
-        if cb then cb() end
-    end, function(down)
+    bindTap(hit, function() if cb then cb() end end, function(down)
         tw(f, TI_FAST, { BackgroundColor3 = down and C.cardPress or C.card })
-        tw(fStroke, TI_FAST, { Color = down and C.accent or C.border, Transparency = down and 0.15 or 0.45 })
-        tw(chev, TI_FAST, { Position = down and UDim2.new(1, -21, 0, 0) or UDim2.new(1, -24, 0, 0) })
+        tw(fStroke, TI_FAST, { Color = down and C.primary or C.border, Transparency = down and 0.05 or 0.35 })
+        tw(chev, TI_FAST, { Position = down and UDim2.new(1, -20, 0, 0) or UDim2.new(1, -24, 0, 0) })
     end)
-    bindHover(hit, function(hov)
-        tw(f, TI_FAST, { BackgroundColor3 = hov and C.cardPress or C.card })
-    end)
+    bindHover(hit, function(hov) tw(f, TI_FAST, { BackgroundColor3 = hov and C.cardPress or C.card }) end)
     return hit
 end
 
@@ -876,7 +1013,7 @@ function UI.toggle(page, title, desc, default, cb)
         Size = UDim2.fromOffset(38, 20), Position = UDim2.new(1, -48, 0.5, -10),
     }, f)
     corner(knob, 10)
-    local kStroke = stroke(knob, C.border, 1, 0.4)
+    local kStroke = stroke(knob, C.border, 1, 0.3)
     local dot = new("Frame", {
         BackgroundColor3 = C.dim, BorderSizePixel = 0,
         Size = UDim2.fromOffset(14, 14), Position = UDim2.fromOffset(3, 3),
@@ -893,18 +1030,16 @@ function UI.toggle(page, title, desc, default, cb)
     local function paint(instant)
         local dPos = state and UDim2.new(1, -17, 0, 3) or UDim2.fromOffset(3, 3)
         local dCol = state and Color3.new(1, 1, 1) or C.dim
-        local kCol = state and C.accent or C.control
-        local ksCol = state and C.accent or C.border
+        local kCol = state and C.primary or C.control
+        local ksCol = state and C.secondary or C.border
         if instant then
-            dot.Position = dPos
-            dot.BackgroundColor3 = dCol
-            knob.BackgroundColor3 = kCol
-            kStroke.Color = ksCol
-            kStroke.Transparency = state and 0.1 or 0.4
+            dot.Position = dPos; dot.BackgroundColor3 = dCol
+            knob.BackgroundColor3 = kCol; kStroke.Color = ksCol
+            kStroke.Transparency = state and 0.1 or 0.3
         else
             tw(dot, TI_SWITCH, { Position = dPos, BackgroundColor3 = dCol })
             tw(knob, TI_SWITCH, { BackgroundColor3 = kCol })
-            tw(kStroke, TI_SWITCH, { Color = ksCol, Transparency = state and 0.1 or 0.4 })
+            tw(kStroke, TI_SWITCH, { Color = ksCol, Transparency = state and 0.1 or 0.3 })
         end
     end
     function api.Set(v)
@@ -915,11 +1050,9 @@ function UI.toggle(page, title, desc, default, cb)
     function api.Get() return state end
     bindTap(hit, function() api.Set(not state) end, function(down)
         tw(f, TI_FAST, { BackgroundColor3 = down and C.cardPress or C.card })
-        tw(fStroke, TI_FAST, { Color = down and C.accent or C.border, Transparency = down and 0.25 or 0.45 })
+        tw(fStroke, TI_FAST, { Color = down and C.primary or C.border, Transparency = down and 0.15 or 0.35 })
     end)
-    bindHover(hit, function(hov)
-        tw(f, TI_FAST, { BackgroundColor3 = hov and C.cardPress or C.card })
-    end)
+    bindHover(hit, function(hov) tw(f, TI_FAST, { BackgroundColor3 = hov and C.cardPress or C.card }) end)
     if state then
         paint(true)
         if cb then
@@ -930,14 +1063,13 @@ function UI.toggle(page, title, desc, default, cb)
     return api
 end
 
--- Compact horizontal multi-toggle pill row (great for skill keys Z/X/C/V/F).
 function UI.chipRow(page, title, desc, items)
     local f = new("Frame", {
         BackgroundColor3 = C.card, BorderSizePixel = 0,
         Size = UDim2.new(1, 0, 0, 56),
     }, page)
-    corner(f, 8)
-    stroke(f, C.border, 1, 0.45)
+    corner(f, 9)
+    stroke(f, C.border, 1, 0.35)
     new("TextLabel", {
         Name = "Title", Text = title or "", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
@@ -945,7 +1077,7 @@ function UI.chipRow(page, title, desc, items)
     }, f)
     local row = new("Frame", {
         BackgroundTransparency = 1,
-        Size = UDim2.new(1, -20, 0, 26), Position = UDim2.fromOffset(10, 24),
+        Size = UDim2.new(1, -20, 0, 26), Position = UDim2.fromOffset(10, 23),
     }, f)
     local gap = 5
     local count = #items
@@ -959,14 +1091,14 @@ function UI.chipRow(page, title, desc, items)
             Position = UDim2.new((idx - 1) / count, (idx - 1) * (gap / count), 0, 0),
         }, row)
         corner(chip, 7)
-        local cStroke = stroke(chip, C.border, 1, 0.35)
+        local cStroke = stroke(chip, C.border, 1, 0.3)
         local state = item.default and true or false
         local api = {}
         local function paint(instant)
-            local bg = state and C.accentSoft or C.control
-            local tc = state and C.accent or C.dim
-            local sc = state and C.accent or C.border
-            local st = state and 0.1 or 0.35
+            local bg = state and C.primarySoft or C.control
+            local tc = state and C.secondary or C.dim
+            local sc = state and C.primary or C.border
+            local st = state and 0.05 or 0.3
             if instant then
                 chip.BackgroundColor3 = bg; chip.TextColor3 = tc
                 cStroke.Color = sc; cStroke.Transparency = st
@@ -982,7 +1114,7 @@ function UI.chipRow(page, title, desc, items)
         end
         function api.Get() return state end
         bindTap(chip, function() api.Set(not state) end, function(down)
-            tw(chip, TI_FAST, { BackgroundColor3 = down and C.controlHot or (state and C.accentSoft or C.control) })
+            tw(chip, TI_FAST, { BackgroundColor3 = down and C.controlHot or (state and C.primarySoft or C.control) })
         end)
         paint(true)
         if state and item.cb then
@@ -997,12 +1129,12 @@ end
 function UI.slider(page, title, desc, min, max, default, cb)
     local f, fStroke = cardBase(page, 50, title, desc, 66)
     local valPill = new("Frame", {
-        BackgroundColor3 = C.accentSoft, BorderSizePixel = 0,
+        BackgroundColor3 = C.primarySoft, BorderSizePixel = 0,
         Size = UDim2.fromOffset(44, 18), Position = UDim2.new(1, -54, 0, 7),
     }, f)
     corner(valPill, 5)
     local val = new("TextLabel", {
-        Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.accent,
+        Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.secondary,
         BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
     }, valPill)
 
@@ -1015,14 +1147,14 @@ function UI.slider(page, title, desc, min, max, default, cb)
         Size = UDim2.new(1, 0, 0, 6), Position = UDim2.new(0, 0, 0.5, -3),
     }, hit)
     corner(track, 3)
-    local fill = new("Frame", { BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(0, 0, 1, 0) }, track)
+    local fill = new("Frame", { BackgroundColor3 = C.primary, BorderSizePixel = 0, Size = UDim2.new(0, 0, 1, 0) }, track)
     corner(fill, 3)
     local thumb = new("Frame", {
         BackgroundColor3 = C.text, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
         Size = UDim2.fromOffset(12, 12), Position = UDim2.new(0, 0, 0.5, 0),
     }, track)
     corner(thumb, 6)
-    local thStroke = stroke(thumb, C.accent, 1.5, 0.55)
+    local thStroke = stroke(thumb, C.secondary, 1.5, 0.45)
 
     local value = math.clamp(default or min, min, max)
     local api = {}
@@ -1044,8 +1176,8 @@ function UI.slider(page, title, desc, min, max, default, cb)
     end
     local function onDragState(active)
         tw(thumb, TI_FAST, { Size = active and UDim2.fromOffset(15, 15) or UDim2.fromOffset(12, 12) })
-        tw(thStroke, TI_FAST, { Transparency = active and 0 or 0.55 })
-        tw(fStroke, TI_FAST, { Color = active and C.accent or C.border, Transparency = active and 0.2 or 0.45 })
+        tw(thStroke, TI_FAST, { Transparency = active and 0 or 0.45 })
+        tw(fStroke, TI_FAST, { Color = active and C.primary or C.border, Transparency = active and 0.1 or 0.35 })
     end
 
     local scroller
@@ -1056,14 +1188,8 @@ function UI.slider(page, title, desc, min, max, default, cb)
         if UI._activeSlider or UI._draggingHeader or UI._draggingFab then return end
         if not scroller then scroller = findScroller(hit) end
         UI._activeSlider = {
-            input = i,
-            isMouse = isMouse,
-            sx = i.Position.X,
-            sy = i.Position.Y,
-            locked = isMouse,
-            scroller = scroller,
-            setFromX = setFromX,
-            onDragState = onDragState,
+            input = i, isMouse = isMouse, sx = i.Position.X, sy = i.Position.Y,
+            locked = isMouse, scroller = scroller, setFromX = setFromX, onDragState = onDragState,
         }
         if isMouse then
             if scroller then scroller.ScrollingEnabled = false end
@@ -1080,14 +1206,14 @@ end
 function UI.dropdown(page, title, desc, options, cb)
     local ROW, ITEM = 40, 27
     local listH = math.min(#options, 5) * ITEM
-    local f, fStroke = cardBase(page, ROW, title, desc, 154)
+    local f, fStroke = cardBase(page, ROW, title, desc, 160)
     f.ClipsDescendants = false
     local pill = new("Frame", {
         BackgroundColor3 = C.control, BorderSizePixel = 0,
-        Size = UDim2.fromOffset(138, 25), Position = UDim2.new(1, -148, 0, 7),
+        Size = UDim2.fromOffset(144, 25), Position = UDim2.new(1, -154, 0, 7),
     }, f)
     corner(pill, 6)
-    local pStroke = stroke(pill, C.border, 1, 0.35)
+    local pStroke = stroke(pill, C.border, 1, 0.3)
     local btn = new("TextButton", {
         Text = (options[1] or "-") .. "  ▾", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Right, BackgroundTransparency = 1, AutoButtonColor = false,
@@ -1096,12 +1222,12 @@ function UI.dropdown(page, title, desc, options, cb)
     }, pill)
     local list = new("ScrollingFrame", {
         Visible = false, BackgroundColor3 = C.control, BorderSizePixel = 0, ZIndex = 6,
-        Size = UDim2.new(1, -16, 0, listH), Position = UDim2.new(0, 8, 0, ROW + 1),
+        Size = UDim2.new(1, -16, 0, listH), Position = UDim2.new(0, 8, 0, ROW + 2),
         CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 3,
         ScrollBarImageColor3 = C.border,
     }, f)
-    corner(list, 7)
-    stroke(list, C.border, 1, 0.2)
+    corner(list, 8)
+    stroke(list, C.border, 1, 0.15)
     new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, list)
 
     local current = options[1]
@@ -1110,16 +1236,16 @@ function UI.dropdown(page, title, desc, options, cb)
     local function paintSelected()
         for opt, ob in pairs(optBtns) do
             local sel = (opt == current)
-            ob.BackgroundColor3 = sel and C.accentSoft or C.control
-            ob.TextColor3 = sel and C.accent or C.text
+            ob.BackgroundColor3 = sel and C.primarySoft or C.control
+            ob.TextColor3 = sel and C.secondary or C.text
         end
     end
     local function setOpen(v)
         list.Visible = v
-        f.Size = UDim2.new(1, 0, 0, v and (ROW + listH + 6) or ROW)
+        f.Size = UDim2.new(1, 0, 0, v and (ROW + listH + 7) or ROW)
         btn.Text = tostring(current) .. (v and "  ▴" or "  ▾")
-        tw(pStroke, TI_FAST, { Color = v and C.accent or C.border, Transparency = v and 0.1 or 0.35 })
-        tw(fStroke, TI_FAST, { Color = v and C.accent or C.border, Transparency = v and 0.25 or 0.45 })
+        tw(pStroke, TI_FAST, { Color = v and C.primary or C.border, Transparency = v and 0.1 or 0.3 })
+        tw(fStroke, TI_FAST, { Color = v and C.primary or C.border, Transparency = v and 0.2 or 0.35 })
     end
     function api.Set(opt)
         current = opt
@@ -1135,7 +1261,7 @@ function UI.dropdown(page, title, desc, options, cb)
         }, list)
         optBtns[opt] = o
         bindTap(o, function() api.Set(opt); setOpen(false) end, function(down)
-            tw(o, TI_FAST, { BackgroundColor3 = down and C.controlHot or (opt == current and C.accentSoft or C.control) })
+            tw(o, TI_FAST, { BackgroundColor3 = down and C.controlHot or (opt == current and C.primarySoft or C.control) })
         end)
     end
     paintSelected()
@@ -1153,26 +1279,26 @@ function UI.statGrid(page)
         AutomaticSize = Enum.AutomaticSize.Y,
     }, page)
     new("UIGridLayout", {
-        CellSize = UDim2.new(0.5, -3, 0, 30),
-        CellPadding = UDim2.fromOffset(6, 4),
+        CellSize = UDim2.new(0.5, -3, 0, 34),
+        CellPadding = UDim2.fromOffset(6, 5),
         SortOrder = Enum.SortOrder.LayoutOrder,
     }, g)
     return g
 end
 
 function UI.stat(page, label)
-    local f = new("Frame", { BackgroundColor3 = C.card, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 30) }, page)
-    corner(f, 7)
-    stroke(f, C.border, 1, 0.45)
+    local f = new("Frame", { BackgroundColor3 = C.card, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 34) }, page)
+    corner(f, 9)
+    stroke(f, C.border, 1, 0.35)
     new("TextLabel", {
-        Text = label, Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.dim,
+        Text = label:upper(), Font = Enum.Font.GothamBold, TextSize = 8, TextColor3 = C.dim,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
-        Size = UDim2.new(0.44, -8, 1, 0), Position = UDim2.fromOffset(9, 0),
+        Size = UDim2.new(1, -16, 0, 11), Position = UDim2.fromOffset(9, 4),
     }, f)
     local v = new("TextLabel", {
-        Text = "", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.text,
-        TextXAlignment = Enum.TextXAlignment.Right, BackgroundTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd,
-        Size = UDim2.new(0.56, -8, 1, 0), Position = UDim2.new(0.44, 0, 0, 0),
+        Text = "-", Font = Enum.Font.GothamBlack, TextSize = 12, TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd,
+        Size = UDim2.new(1, -16, 0, 15), Position = UDim2.fromOffset(9, 15),
     }, f)
     return v
 end
@@ -1180,23 +1306,23 @@ end
 function UI.textbox(page, placeholder, cb)
     local f = new("Frame", {
         BackgroundColor3 = C.card, BorderSizePixel = 0,
-        Size = UDim2.new(1, 0, 0, 34),
+        Size = UDim2.new(1, 0, 0, 36),
     }, page)
-    corner(f, 8)
-    stroke(f, C.border, 1, 0.45)
+    corner(f, 9)
+    stroke(f, C.border, 1, 0.35)
     local box = new("TextBox", {
         PlaceholderText = placeholder or "", Text = "", ClearTextOnFocus = false,
         Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = C.text, PlaceholderColor3 = C.dim,
         BackgroundColor3 = C.control, BorderSizePixel = 0, TextXAlignment = Enum.TextXAlignment.Left,
-        Size = UDim2.new(1, -12, 0, 22), Position = UDim2.fromOffset(6, 6),
+        Size = UDim2.new(1, -12, 0, 24), Position = UDim2.fromOffset(6, 6),
     }, f)
     corner(box, 6)
-    local bStroke = stroke(box, C.border, 1, 0.4)
+    local bStroke = stroke(box, C.border, 1, 0.35)
     new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, box)
     if UI._core then
-        UI._core.track(box.Focused:Connect(function() tw(bStroke, TI_FAST, { Color = C.accent, Transparency = 0.1 }) end))
+        UI._core.track(box.Focused:Connect(function() tw(bStroke, TI_FAST, { Color = C.primary, Transparency = 0.05 }) end))
         UI._core.track(box.FocusLost:Connect(function(enter)
-            tw(bStroke, TI_FAST, { Color = C.border, Transparency = 0.4 })
+            tw(bStroke, TI_FAST, { Color = C.border, Transparency = 0.35 })
             if cb then cb(box.Text, enter) end
         end))
     else
@@ -1207,8 +1333,8 @@ end
 
 function UI.output(page)
     local f = new("Frame", { Size = UDim2.new(1, 0, 0, 148), BackgroundColor3 = C.bar, BorderSizePixel = 0 }, page)
-    corner(f, 8)
-    stroke(f, C.border, 1, 0.35)
+    corner(f, 9)
+    stroke(f, C.border, 1, 0.25)
     return new("TextLabel", {
         Text = "", Font = Enum.Font.Code, TextSize = 10, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
@@ -1223,7 +1349,7 @@ function UI.notify(text, duration)
     if not holder then
         holder = new("Frame", {
             Name = "Toasts", BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 1),
-            Position = UDim2.new(1, -10, 1, -10), Size = UDim2.fromOffset(215, 130),
+            Position = UDim2.new(1, -10, 1, -10), Size = UDim2.fromOffset(220, 130),
         }, UI.gui)
         local l = new("UIListLayout", { Padding = UDim.new(0, 4), VerticalAlignment = Enum.VerticalAlignment.Bottom }, holder)
         l.HorizontalAlignment = Enum.HorizontalAlignment.Right
@@ -1235,12 +1361,12 @@ function UI.notify(text, duration)
         if old and old.Parent then old:Destroy() end
     end
     local t = new("TextLabel", {
-        Text = "  " .. text, Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.text,
+        Text = "  " .. text, Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundColor3 = C.card, BorderSizePixel = 0,
         Size = UDim2.new(1, 0, 0, 26), TextWrapped = true,
     }, holder)
-    corner(t, 7)
-    stroke(t, C.accent, 1, 0.5)
+    corner(t, 8)
+    stroke(t, C.primary, 1, 0.35)
     UI._toastList[#UI._toastList + 1] = t
     task.delay(duration or 3, function()
         if t and t.Parent then t:Destroy() end
@@ -1270,9 +1396,10 @@ local RunService = game:GetService("RunService")
 local LP = Players.LocalPlayer
 
 local M = {}
-M.config = { speed = 200 }   -- studs/s; 200 suits the huge Sea 3 map. Drop to ~100 if anti-cheat kicks/loopbacks.
+M.config = { speed = 200, autoStop = true }   -- autoStop cancels active tween whenever a feature toggles
 M._tween = nil
 M._tweenConn = nil
+M._tweenTarget = nil
 M._charParts = {}
 M.waypoints = {}
 
@@ -1355,22 +1482,42 @@ M.bosses = {
 }
 
 function M.hrp() local ch = LP and LP.Character; return ch and ch:FindFirstChild("HumanoidRootPart") end
+function M.isActive() return M._tween ~= nil end
 function M.cancel()
+    M._tweenTarget = nil
     if M._tweenConn then pcall(function() M._tweenConn:Disconnect() end); M._tweenConn = nil end
     if M._tween then pcall(function() M._tween:Cancel() end); M._tween = nil end
+    local h = M.hrp()
+    if h then h.AssemblyLinearVelocity = Vector3.zero end
+end
+function M.autoCancel()
+    if M.config.autoStop and M._tween then M.cancel() end
 end
 
 function M.go(pos)
     local hrp = M.hrp()
-    if not hrp then return end
+    if not hrp or not pos then return end
     local dist = (hrp.Position - pos).Magnitude
+    -- Avoid TweenService churn for tiny hops
+    if dist <= 10 then
+        M.cancel()
+        hrp.CFrame = CFrame.new(pos)
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        return
+    end
+    -- Skip recreating tween if already flying to virtually the same point
+    if M._tween and M._tweenTarget and (M._tweenTarget - pos).Magnitude < 4 then
+        return M._tween
+    end
     local t = math.clamp(dist / math.max(M.config.speed, 1), 0.05, 90)
     M.cancel()
+    M._tweenTarget = pos
     local tw = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), { CFrame = CFrame.new(pos) })
     M._tween = tw
     M._tweenConn = tw.Completed:Connect(function()
         if M._tween == tw then
             M._tween = nil
+            M._tweenTarget = nil
             if M._tweenConn then M._tweenConn:Disconnect(); M._tweenConn = nil end
         end
     end)
@@ -1394,8 +1541,11 @@ local function playerLevel()
 end
 
 function M.setAutoSecondSea(on)
+    M.autoCancel()
     M._seaOn = on
+    M._seaGen = (M._seaGen or 0) + 1
     if not (on and M._core) then return end
+    local gen = M._seaGen
     M._core.spawn(function()
         local function finish(msg)
             if msg and M._ui then M._ui.notify(msg) end
@@ -1409,7 +1559,7 @@ function M.setAutoSecondSea(on)
         end
         M.go(M.secondSea.captain + Vector3.new(0, 4, 0))
         for _ = 1, 80 do
-            if not M._seaOn then return end
+            if not M._seaOn or M._seaGen ~= gen then return end
             local h = M.hrp()
             if h and (h.Position - M.secondSea.captain).Magnitude < 25 then break end
             task.wait(0.25)
@@ -1427,9 +1577,13 @@ end
 
 M.thirdSea = { level = 1500 }
 function M.setAutoThirdSea(on)
+    M.autoCancel()
     M._sea3On = on
+    M._sea3Gen = (M._sea3Gen or 0) + 1
     if not (on and M._core) then return end
+    local gen = M._sea3Gen
     M._core.spawn(function()
+        if not M._sea3On or M._sea3Gen ~= gen then return end
         local function finish(msg)
             if msg and M._ui then M._ui.notify(msg) end
             M._sea3On = false
@@ -1560,6 +1714,17 @@ function M.init(Core, UI)
         UI.notify("Saved: " .. name)
     end)
 
+    local settingsPage = UI.page("Settings")
+    if settingsPage then
+        UI.section(settingsPage, "MOVEMENT & TWEEN")
+        UI.toggle(settingsPage, "Auto Stop Tween", "Cancel active flight immediately on toggle changes", M.config.autoStop, function(s)
+            M.config.autoStop = s
+            if s then M.cancel() end
+        end)
+        UI.slider(settingsPage, "Tween speed", "Flight speed (studs/s)", 80, 350, M.config.speed, function(v) M.config.speed = v end)
+        UI.button(settingsPage, "Stop tween now", "Immediately stop any active flight", function() M.cancel(); UI.notify("Tween stopped") end)
+    end
+
     Core.register("teleport", M)
     return M
 end
@@ -1577,10 +1742,16 @@ local VIM = game:GetService("VirtualInputManager")
 local LP = Players.LocalPlayer
 
 local M = {}
+M.SPEEDS = {
+    Low = 0.25,
+    Medium = 0.15,
+    Fast = 0.08,
+    ["Super Fast"] = 0.04,
+}
 M.config = {
     range = 120, delay = 0.15,
     targetPlayers = true, playerRange = 60,
-    fast = false,
+    fast = false, fastMode = "Medium",
     auraRange = 60, losCheck = true,
     aimSmooth = 0.15,
     clickInterval = 0.25,
@@ -1588,6 +1759,7 @@ M.config = {
     followDist = 6, attack1v1 = false,
     spectate = false, aim = false,
 }
+M._attacking, M._lastAtkAt = false, 0
 M.lastHitId = nil
 M._combo, M._hooked = 0, false
 M._mobAuto, M._playerAuto, M._aura, M._autoClick, M._follow = false, false, false, false, false
@@ -1617,7 +1789,27 @@ local function net()
     _regHit = n:FindFirstChild("RE/RegisterHit")
     return _regAtk, _regHit
 end
-local function effDelay() return M.config.fast and 0.08 or M.config.delay end
+local function effDelay()
+    return M.SPEEDS[M.config.fastMode] or (M.config.fast and 0.08 or M.config.delay)
+end
+local function autoCancelTween()
+    local tp = M._core and M._core.modules.teleport
+    if tp and tp.autoCancel then tp.autoCancel() end
+end
+local function fireFruitM1(targetPos, hrpPart)
+    local ch = LP.Character
+    local tool = ch and ch:FindFirstChildOfClass("Tool")
+    if not tool then return end
+    local orig = tool:GetAttribute("OriginalName")
+    local isFruit = (tool.ToolTip == "Blox Fruit") or (orig and tostring(orig):find("-") ~= nil)
+    if not isFruit then return end
+    local lcr = tool:FindFirstChild("LeftClickRemote")
+    if lcr and hrpPart and targetPos then
+        local delta = targetPos - hrpPart.Position
+        local dir = (delta.Magnitude > 0.01) and delta.Unit or hrpPart.CFrame.LookVector
+        pcall(function() lcr:FireServer(dir, M._combo) end)
+    end
+end
 
 function M.hrp() local ch = LP and LP.Character; return ch and ch:FindFirstChild("HumanoidRootPart") end
 
@@ -1778,27 +1970,48 @@ function M.nearestPlayer(range)
 end
 
 function M.attackOnce(enemy)
+    if not enemy or M._attacking then return end
+    local now = os.clock()
+    if (now - M._lastAtkAt) < effDelay() then return end
+    M._attacking = true
+    M._lastAtkAt = now
     ensureNotRod()
     local RegisterAttack, RegisterHit = net()
-    if not (RegisterAttack and RegisterHit and enemy) then return end
     local part = enemy:FindFirstChild("HumanoidRootPart") or enemy.PrimaryPart
         or enemy:FindFirstChildWhichIsA("BasePart")
-    if not part then return end
-    M._combo = (M._combo % 4) + 1
-    RegisterAttack:FireServer(0.4, M._combo)
-    RegisterHit:FireServer(part, {}, nil, M.lastHitId)   -- 4th arg = captured hitId; without it the hit is ignored
+    if RegisterAttack and RegisterHit and part then
+        M._combo = (M._combo % 4) + 1
+        pcall(function()
+            RegisterAttack:FireServer(0.4, M._combo)
+            RegisterHit:FireServer(part, {}, nil, M.lastHitId)
+        end)
+        fireFruitM1(part.Position, M.hrp())
+    end
+    M._attacking = false
 end
 
 function M.attackMany(list)
+    if #list == 0 or M._attacking then return end
+    local now = os.clock()
+    if (now - M._lastAtkAt) < effDelay() then return end
+    M._attacking = true
+    M._lastAtkAt = now
     ensureNotRod()
     local RegisterAttack, RegisterHit = net()
-    if not (RegisterAttack and RegisterHit) or #list == 0 then return end
-    M._combo = (M._combo % 4) + 1
-    RegisterAttack:FireServer(0.4, M._combo)
-    for _, e in ipairs(list) do
-        local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
-        if part then RegisterHit:FireServer(part, {}, nil, M.lastHitId) end
+    if RegisterAttack and RegisterHit then
+        M._combo = (M._combo % 4) + 1
+        pcall(function() RegisterAttack:FireServer(0.4, M._combo) end)
+        local h, firstPos = M.hrp(), nil
+        for _, e in ipairs(list) do
+            local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+            if part then
+                if not firstPos then firstPos = part.Position end
+                pcall(function() RegisterHit:FireServer(part, {}, nil, M.lastHitId) end)
+            end
+        end
+        if firstPos then fireFruitM1(firstPos, h) end
     end
+    M._attacking = false
 end
 
 function M.playersInRange(range)
@@ -1821,55 +2034,51 @@ end
 
 function M.setMobAuto(on)
     M._mobAuto = on and true or false
-    M._mobAutoGen = (M._mobAutoGen or 0) + 1
-    if M._mobAuto and M._core then
-        local gen = M._mobAutoGen
-        M._core.spawn(function()
-            while M._mobAuto and M._mobAutoGen == gen do
-                M.attackOnce(M.nearest(M.config.range))
-                task.wait(effDelay())
-            end
+    if not M._core then return end
+    if M._mobAuto then
+        M._core.schedule("combat.mobAuto", effDelay, function()
+            M.attackOnce(M.nearest(M.config.range))
         end)
+    else
+        M._core.cancelTask("combat.mobAuto")
     end
 end
 
 function M.setPlayerAuto(on)
+    autoCancelTween()
     M._playerAuto = on and true or false
-    M._playerAutoGen = (M._playerAutoGen or 0) + 1
-    if M._playerAuto and M._core then
-        local gen = M._playerAutoGen
-        M._core.spawn(function()
-            while M._playerAuto and M._playerAutoGen == gen do
-                M.attackPlayersInRange(M.config.playerRange)
-                task.wait(effDelay())
-            end
+    if not M._core then return end
+    if M._playerAuto then
+        M._core.schedule("combat.playerAuto", effDelay, function()
+            M.attackPlayersInRange(M.config.playerRange)
         end)
+    else
+        M._core.cancelTask("combat.playerAuto")
     end
 end
 
 function M.setAura(on)
+    autoCancelTween()
     M._aura = on and true or false
-    M._auraGen = (M._auraGen or 0) + 1
-    if M._aura and M._core then
-        local gen = M._auraGen
-        M._core.spawn(function()
-            while M._aura and M._auraGen == gen do
-                local h, folder = M.hrp(), workspace:FindFirstChild("Enemies")
-                if h and folder then
-                    local list = {}
-                    for _, e in ipairs(folder:GetChildren()) do
-                        local hum = e:FindFirstChildOfClass("Humanoid")
-                        local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
-                        if hum and hum.Health > 0 and part and (part.Position - h.Position).Magnitude <= M.config.auraRange then
-                            if not M.config.losCheck or losClear(h.Position, part, e) then list[#list + 1] = e end
-                        end
+    if not M._core then return end
+    if M._aura then
+        M._core.schedule("combat.aura", effDelay, function()
+            local h, folder = M.hrp(), workspace:FindFirstChild("Enemies")
+            if h and folder then
+                local list = {}
+                for _, e in ipairs(folder:GetChildren()) do
+                    local hum = e:FindFirstChildOfClass("Humanoid")
+                    local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                    if hum and hum.Health > 0 and part and (part.Position - h.Position).Magnitude <= M.config.auraRange then
+                        if not M.config.losCheck or losClear(h.Position, part, e) then list[#list + 1] = e end
                     end
-                    M.attackMany(list)
                 end
-                if M.config.targetPlayers then M.attackPlayersInRange(M.config.auraRange) end
-                task.wait(effDelay())
+                M.attackMany(list)
             end
+            if M.config.targetPlayers then M.attackPlayersInRange(M.config.auraRange) end
         end)
+    else
+        M._core.cancelTask("combat.aura")
     end
 end
 
@@ -1884,36 +2093,33 @@ function M.pressKey(name)
 end
 function M.setAutoClick(on)
     M._autoClick = on and true or false
-    M._autoClickGen = (M._autoClickGen or 0) + 1
-    if M._autoClick and M._core then
-        local gen = M._autoClickGen
-        M._core.spawn(function()
-            while M._autoClick and M._autoClickGen == gen do
-                for k, enabled in pairs(M.config.keys) do
-                    if not M._autoClick or M._autoClickGen ~= gen then break end
-                    if enabled then M.pressKey(k) end
-                end
-                task.wait(M.config.clickInterval)
+    if not M._core then return end
+    if M._autoClick then
+        M._core.schedule("combat.autoClick", function() return M.config.clickInterval end, function()
+            for k, enabled in pairs(M.config.keys) do
+                if not M._autoClick then break end
+                if enabled then M.pressKey(k) end
             end
         end)
+    else
+        M._core.cancelTask("combat.autoClick")
     end
 end
 
 function M.setFollow(on)
+    autoCancelTween()
     M._follow = on and true or false
-    M._followGen = (M._followGen or 0) + 1
-    if M._follow and M._core then
-        local gen = M._followGen
-        M._core.spawn(function()
-            while M._follow and M._followGen == gen do
-                local tp = M._core.modules.teleport
-                local ch = M.nearestPlayer()
-                local ph = ch and ch:FindFirstChild("HumanoidRootPart")
-                if tp and ph then tp.go(ph.Position + ph.CFrame.LookVector * -M.config.followDist) end
-                if M.config.attack1v1 and ch then M.attackOnce(ch) end
-                task.wait(0.3)
-            end
+    if not M._core then return end
+    if M._follow then
+        M._core.schedule("combat.follow", 0.3, function()
+            local tp = M._core.modules.teleport
+            local ch = M.nearestPlayer()
+            local ph = ch and ch:FindFirstChild("HumanoidRootPart")
+            if tp and ph then tp.go(ph.Position + ph.CFrame.LookVector * -M.config.followDist) end
+            if M.config.attack1v1 and ch then M.attackOnce(ch) end
         end)
+    else
+        M._core.cancelTask("combat.follow")
     end
 end
 
@@ -1973,27 +2179,29 @@ function M.chat(msg)
 end
 function M.setNoStun(on)
     M._noStunOn = on and true or false
-    M._noStunGen = (M._noStunGen or 0) + 1
-    if M._noStunOn and M._core then
-        local gen = M._noStunGen
-        M._core.spawn(function()
-            while M._noStunOn and M._noStunGen == gen do
-                local ch = LP.Character
-                local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-                if ch and hum then
-                    if hum.PlatformStand then hum.PlatformStand = false end
-                    for _, a in ipairs({ "Stun", "Stunned" }) do
-                        if ch:GetAttribute(a) then ch:SetAttribute(a, false) end
-                    end
+    if not M._core then return end
+    if M._noStunOn then
+        M._core.schedule("combat.noStun", 0.1, function()
+            local ch = LP.Character
+            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            if ch and hum then
+                if hum.PlatformStand then hum.PlatformStand = false end
+                for _, a in ipairs({ "Stun", "Stunned" }) do
+                    if ch:GetAttribute(a) then ch:SetAttribute(a, false) end
                 end
-                task.wait(0.1)
             end
         end)
+    else
+        M._core.cancelTask("combat.noStun")
     end
 end
 function M.setBounty(on)
+    autoCancelTween()
     M._bountyOn = on and true or false
     M._bountyGen = (M._bountyGen or 0) + 1
+    if M._ui and M._ui.setStatus then
+        M._ui.setStatus(M._bountyOn and "BOUNTY HUNT" or "IDLE", M._bountyOn)
+    end
     if not (M._bountyOn and M._core) then return end
     local gen = M._bountyGen
     M._core.spawn(function()
@@ -2043,7 +2251,7 @@ function M.stop()
 end
 
 function M.init(Core, UI)
-    M._core = Core
+    M._core, M._ui = Core, UI
     M.installCapture()
 
     Core.track(RunService.RenderStepped:Connect(function()
@@ -2068,14 +2276,18 @@ function M.init(Core, UI)
     end))
 
     local page = UI.page("Combat")
-    UI.section(page, "ATTACK & AURA")
-    UI.toggle(page, "Auto attack (mobs)", "Attack the nearest mob (standalone)", false, function(s) M.setMobAuto(s) end)
+    UI.section(page, "ATTACK & SPEED")
+    UI.segmented(page, "Fast Attack", { "Low", "Medium", "Fast", "Super Fast" }, M.config.fastMode, function(mode)
+        M.config.fastMode = mode
+        M.config.fast = (mode == "Fast" or mode == "Super Fast")
+    end)
+    UI.toggle(page, "Auto attack (mobs)", "Attack the nearest mob (supports Fruit M1)", false, function(s) M.setMobAuto(s) end)
     UI.slider(page, "Attack range", "Mob detection radius", 1, 300, M.config.range, function(v) M.config.range = v end)
-    UI.toggle(page, "Fast attack", "Minimum delay between hits", M.config.fast, function(s) M.config.fast = s end)
+
+    UI.section(page, "KILL AURA")
     UI.toggle(page, "Kill aura", "Hit everything in range (mobs + players)", false, function(s) M.setAura(s) end)
     UI.slider(page, "Aura range", "Radius", 10, 200, M.config.auraRange, function(v) M.config.auraRange = v end)
     UI.toggle(page, "Line of sight", "Only hit visible targets", M.config.losCheck, function(s) M.config.losCheck = s end)
-    UI.toggle(page, "Attack players while farming", "Hit nearby players during auto-farm too", M.config.targetPlayers, function(s) M.config.targetPlayers = s end)
 
     UI.section(page, "AUTO SKILLS")
     UI.toggle(page, "Auto skills", "Auto-press the skill keys", false, function(s) M.setAutoClick(s) end)
@@ -2091,30 +2303,32 @@ function M.init(Core, UI)
     UI.chipRow(page, "Skill keys", "Toggle keys in rotation", keyItems)
     UI.slider(page, "Skill interval (ms)", "Delay between key series", 100, 1000, math.floor(M.config.clickInterval * 1000), function(v) M.config.clickInterval = v / 1000 end)
 
-    UI.section(page, "PVP & AIM")
-    UI.toggle(page, "Auto attack players", "Attack the nearby players", false, function(s) M.setPlayerAuto(s) end)
-    UI.slider(page, "Player range", "Player detection radius", 10, 200, M.config.playerRange, function(v) M.config.playerRange = v end)
-    UI.toggle(page, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s end)
-    UI.slider(page, "Smoothness", "Lower = smoother", 3, 100, math.floor(M.config.aimSmooth * 100), function(v) M.config.aimSmooth = v / 100 end)
-    UI.toggle(page, "Follow nearest", "Teleport onto the nearest player", false, function(s) M.setFollow(s) end)
-    UI.toggle(page, "1v1 (attack target)", "Attack the followed player", false, function(s) M.config.attack1v1 = s end)
-    UI.toggle(page, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s end)
-    UI.button(page, "Show captured hit id", "hitId from your last real M1", function()
+    local pvp = UI.page("PvP")
+    UI.section(pvp, "PLAYER COMBAT")
+    UI.toggle(pvp, "Auto attack players", "Attack nearby players", false, function(s) M.setPlayerAuto(s) end)
+    UI.slider(pvp, "Player range", "Player detection radius", 10, 200, M.config.playerRange, function(v) M.config.playerRange = v end)
+    UI.toggle(pvp, "Attack players while farming", "Hit nearby players during auto-farm too", M.config.targetPlayers, function(s) M.config.targetPlayers = s end)
+    UI.toggle(pvp, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s end)
+    UI.slider(pvp, "Smoothness", "Lower = smoother", 3, 100, math.floor(M.config.aimSmooth * 100), function(v) M.config.aimSmooth = v / 100 end)
+    UI.toggle(pvp, "Follow nearest", "Teleport onto the nearest player", false, function(s) M.setFollow(s) end)
+    UI.toggle(pvp, "1v1 (attack target)", "Attack the followed player", false, function(s) M.config.attack1v1 = s end)
+    UI.toggle(pvp, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s end)
+    UI.button(pvp, "Show captured hit id", "hitId from your last real M1", function()
         UI.notify(M.lastHitId and ("hitId: " .. tostring(M.lastHitId)) or "No hitId yet — do one real M1")
     end)
 
-    UI.section(page, "AUTO BOUNTY V4")
-    UI.toggle(page, "Auto Bounty", "Hunt players (fly to target, attack, guards)", false, function(s) M.setBounty(s) end)
-    UI.dropdown(page, "Target team", "Which team to hunt", { "Both", "Pirates", "Marines" }, function(s) M.bounty.team = s end)
-    UI.dropdown(page, "Farm method", "How to pick the target", { "Nearest", "Lowest HP" }, function(s) M.bounty.method = s end)
-    UI.toggle(page, "Don't attack friends", "Skip your Roblox friends", M.bounty.noFriends, function(s) M.bounty.noFriends = s end)
-    UI.toggle(page, "Don't attack Cup holders", "Skip players holding a Cup (truce)", M.bounty.noCup, function(s) M.bounty.noCup = s end)
-    UI.toggle(page, "No stun", "Counter stun (PlatformStand / stun attributes)", false, function(s) M.setNoStun(s) end)
-    UI.toggle(page, "Invisible from Ken", "Best-effort: strike from behind/above", M.bounty.invisKen, function(s) M.bounty.invisKen = s end)
-    UI.toggle(page, "Chat after kill", "Send a message when a target dies", M.bounty.chatKill, function(s) M.bounty.chatKill = s end)
-    UI.textbox(page, "Kill message (default: gg)", function(t) M.bounty.chatMsg = (t ~= "" and t) or "gg" end)
-    UI.slider(page, "Safe zone HP %", "Retreat below this health", 0, 100, M.bounty.safePct, function(v) M.bounty.safePct = v end)
-    UI.slider(page, "Max time on target (s)", "Switch after this many seconds", 5, 60, M.bounty.maxTime, function(v) M.bounty.maxTime = v end)
+    UI.section(pvp, "AUTO BOUNTY V4")
+    UI.toggle(pvp, "Auto Bounty", "Hunt players (fly to target, attack, guards)", false, function(s) M.setBounty(s) end)
+    UI.dropdown(pvp, "Target team", "Which team to hunt", { "Both", "Pirates", "Marines" }, function(s) M.bounty.team = s end)
+    UI.dropdown(pvp, "Farm method", "How to pick the target", { "Nearest", "Lowest HP" }, function(s) M.bounty.method = s end)
+    UI.toggle(pvp, "Don't attack friends", "Skip your Roblox friends", M.bounty.noFriends, function(s) M.bounty.noFriends = s end)
+    UI.toggle(pvp, "Don't attack Cup holders", "Skip players holding a Cup (truce)", M.bounty.noCup, function(s) M.bounty.noCup = s end)
+    UI.toggle(pvp, "No stun", "Counter stun (PlatformStand / stun attributes)", false, function(s) M.setNoStun(s) end)
+    UI.toggle(pvp, "Invisible from Ken", "Best-effort: strike from behind/above", M.bounty.invisKen, function(s) M.bounty.invisKen = s end)
+    UI.toggle(pvp, "Chat after kill", "Send a message when a target dies", M.bounty.chatKill, function(s) M.bounty.chatKill = s end)
+    UI.textbox(pvp, "Kill message (default: gg)", function(t) M.bounty.chatMsg = (t ~= "" and t) or "gg" end)
+    UI.slider(pvp, "Safe zone HP %", "Retreat below this health", 0, 100, M.bounty.safePct, function(v) M.bounty.safePct = v end)
+    UI.slider(pvp, "Max time on target (s)", "Switch after this many seconds", 5, 60, M.bounty.maxTime, function(v) M.bounty.maxTime = v end)
 
     Core.register("combat", M)
     return M
@@ -2136,9 +2350,14 @@ M.config = {
     questInterval = 5, attackInterval = 0.2, heightOffset = 12,
     hoverRange = 250,
     bring = false,
-    equip = false, equipType = "Melee",
+    equip = true, equipType = "Melee",
     stat = "Melee", statAmount = 1,
 }
+M.modes = { "Level", "Nearest", "Boss", "Material", "Bones", "Chest" }
+M.farmMode = "Level"
+M._boneOn = false
+M.boneSpawn = Vector3.new(-9508.5, 141.2, 6086.1)
+M.boneMobs = { ["reborn skeleton"] = true, ["living zombie"] = true, ["demonic soul"] = true, ["posessed mummy"] = true }
 M._mobName = nil
 M._anchor, M._collecting = nil, false
 M._fruitSkip = setmetatable({}, { __mode = "k" })
@@ -2500,17 +2719,19 @@ function M.addPoint(stat, amount)
     if M._core then M._core.info("AddPoint", stat, amount) end
 end
 
-local function loop(flag, genKey, fn, interval)
-    if not M._core then return end
-    M[genKey] = (M[genKey] or 0) + 1
-    local gen = M[genKey]
-    M._core.spawn(function() while M[flag] and M[genKey] == gen do fn(); task.wait(interval) end end)
+local function autoCancelTween()
+    local tp = M._core and M._core.modules.teleport
+    if tp and tp.autoCancel then tp.autoCancel() end
 end
 
 function M.setStatAuto(on)
     M._statAuto = on
-    if on then loop("_statAuto", "_statGen", function() M.addPoint() end, 1)
-    else M._statGen = (M._statGen or 0) + 1 end
+    if not M._core then return end
+    if on then
+        M._core.schedule("farm.stats", 1, function() M.addPoint() end)
+    else
+        M._core.cancelTask("farm.stats")
+    end
 end
 
 function M._farmStep(combat, teleport)
@@ -2640,9 +2861,108 @@ function M.startWatchdog()
     end)
 end
 
+function M._syncFarmUI(mode, active)
+    if M._farmAction then
+        M._farmAction.SetActive(active, active and ("Active: " .. tostring(mode) .. "  •  Weapon: " .. M.config.equipType) or ("Selected: " .. tostring(M.farmMode) .. "  •  Weapon: " .. M.config.equipType))
+    end
+    if M._ui and M._ui.setStatus then
+        M._ui.setStatus(active and ("FARM: " .. tostring(mode):upper()) or "IDLE", active)
+    end
+end
+
+function M.stopAll()
+    autoCancelTween()
+    M._farmOn, M._bossOn, M._nearestOn, M._boneOn = false, false, false, false
+    M._farmGen = (M._farmGen or 0) + 1
+    M._nearestGen = (M._nearestGen or 0) + 1
+    M._bossGen = (M._bossGen or 0) + 1
+    M._boneGen = (M._boneGen or 0) + 1
+    M._target, M._anchor, M._collecting = nil, nil, false
+    local fr = M._core and M._core.modules.fruits
+    if fr and fr._chestOn then fr.setChestFarm(false) end
+    M._syncFarmUI(M.farmMode, false)
+end
+
+function M.setBoneFarm(on)
+    autoCancelTween()
+    M._boneOn = on and true or false
+    M._boneGen = (M._boneGen or 0) + 1
+    if on then M._farmOn, M._bossOn, M._nearestOn = false, false, false end
+    if not (on and M._core) then return end
+    local gen = M._boneGen
+    M._target, M._anchor = nil, nil
+    M._core.spawn(function()
+        local combat, teleport = M._core.modules.combat, M._core.modules.teleport
+        if combat and combat.setupHitId then combat.setupHitId() end
+        while M._boneOn and M._boneGen == gen do
+            local h, folder = hrp(), workspace:FindFirstChild("Enemies")
+            local list, best, bestD = {}, nil, nil
+            if h and folder then
+                local myPos = h.Position
+                for _, e in ipairs(folder:GetChildren()) do
+                    if M.boneMobs[e.Name:lower()] then
+                        local hum = e:FindFirstChildOfClass("Humanoid")
+                        local ep = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                        if hum and hum.Health > 0 and ep then
+                            list[#list + 1] = e
+                            local d = (ep.Position - myPos).Magnitude
+                            if not bestD or d < bestD then best, bestD = e, d end
+                        end
+                    end
+                end
+            end
+            if best and teleport and combat then
+                M._target = best
+                local ep = best:FindFirstChild("HumanoidRootPart") or best.PrimaryPart
+                if ep and h and (ep.Position - h.Position).Magnitude > M.config.hoverRange then
+                    teleport.go(ep.Position + Vector3.new(0, M.config.heightOffset, 0))
+                end
+                M.equipWeapon(M.config.equipType)
+                if M.config.bring then combat.attackMany(list) else combat.attackOnce(best) end
+                if combat.config.targetPlayers then combat.attackPlayersInRange(combat.config.playerRange) end
+                task.wait(M.config.attackInterval)
+            elseif teleport and h then
+                M._target = nil
+                local dist = (h.Position - M.boneSpawn).Magnitude
+                if dist > 150 then
+                    teleport.go(M.boneSpawn + Vector3.new(0, M.config.heightOffset, 0))
+                    task.wait(math.clamp(dist / math.max((teleport.config and teleport.config.speed) or 200, 1), 0.3, 40))
+                else
+                    task.wait(1.0)
+                end
+            else
+                task.wait(0.8)
+            end
+        end
+    end)
+    M._core.info("bone farm", on and "ON" or "OFF")
+end
+
+function M.startMode(mode)
+    mode = mode or M.farmMode or "Level"
+    M.farmMode = mode
+    M.stopAll()
+    if mode == "Level" then
+        M.setFarm(true)
+    elseif mode == "Nearest" then
+        M.setNearestFarm(true)
+    elseif mode == "Boss" then
+        M.setBossFarm(true)
+    elseif mode == "Material" then
+        M.setMaterialFarm(true)
+    elseif mode == "Bones" then
+        M.setBoneFarm(true)
+    elseif mode == "Chest" then
+        local fr = M._core and M._core.modules.fruits
+        if fr then fr.setChestFarm(true) end
+    end
+    M._syncFarmUI(mode, true)
+end
+
 function M.setFarm(on)
+    autoCancelTween()
     M._farmOn = on
-    if on then M._bossOn, M._nearestOn = false, false end
+    if on then M._bossOn, M._nearestOn, M._boneOn = false, false, false end
     if not M._core then return end
     M._curKey, M._target, M._collecting, M._anchor = nil, nil, false, nil
     M._killCount, M._killReq, M._prevAlive = 0, 8, nil
@@ -2661,9 +2981,10 @@ function M.setFarm(on)
 end
 
 function M.setNearestFarm(on)
+    autoCancelTween()
     M._nearestOn = on
     M._nearestGen = (M._nearestGen or 0) + 1
-    if on then M._farmOn, M._bossOn = false, false end
+    if on then M._farmOn, M._bossOn, M._boneOn = false, false, false end
     if not (on and M._core) then return end
     local gen = M._nearestGen
     M._mobName, M._anchor, M._target = nil, nil, nil
@@ -2692,9 +3013,10 @@ function M.setNearestFarm(on)
 end
 
 function M.setBossFarm(on)
+    autoCancelTween()
     M._bossOn = on
     M._bossGen = (M._bossGen or 0) + 1
-    if on then M._farmOn, M._nearestOn = false, false end
+    if on then M._farmOn, M._nearestOn, M._boneOn = false, false, false end
     if not (on and M._core) then return end
     local gen = M._bossGen
     M._target = nil
@@ -2751,7 +3073,7 @@ function M.setAutoNextIsland(on)
 end
 
 function M.stop()
-    M._statAuto, M._farmOn, M._bossOn, M._nearestOn = false, false, false, false
+    M._statAuto, M._farmOn, M._bossOn, M._nearestOn, M._boneOn = false, false, false, false, false
     local h = hrp()
     if h and h.Anchored then h.Anchored = false end
 end
@@ -2761,7 +3083,7 @@ function M.init(Core, UI)
 
     local cachedY, cachedOffset = nil, Vector3.zero
     Core.track(RunService.Heartbeat:Connect(function()
-        if not (M._farmOn or M._bossOn or M._nearestOn) then return end
+        if not (M._farmOn or M._bossOn or M._nearestOn or M._boneOn) then return end
         local h = hrp()
         if not h then return end
         if h.Anchored then h.Anchored = false end
@@ -2810,56 +3132,60 @@ function M.init(Core, UI)
 
     local page = UI.page("Farm")
 
-    UI.section(page, "LEVEL FARM")
-    UI.toggle(page, "Auto level farm", "Quest + move to quest mob + attack", false, function(s) M.setFarm(s) end)
-    UI.toggle(page, "Farm Nearest", "Farm the nearest mob (any type, no quest)", false, function(s) M.setNearestFarm(s) end)
-    local nextIslGroup = UI.group(page, "Sea2,Sea3")
-    UI.toggle(nextIslGroup, "Auto Next Island", "Auto-progress: farm the mob matching your level", false, function(s) M.setAutoNextIsland(s) end)
+    UI.section(page, "AUTO FARM")
+    UI.dropdown(page, "Farm mode", "Choose what to farm, then press Start", M.modes, function(sel)
+        M.farmMode = sel
+        if M._farmAction and M._farmAction.IsActive() then
+            M.startMode(sel)
+        else
+            M._syncFarmUI(sel, false)
+        end
+    end)
+    M._farmAction = UI.primaryAction(page, "Start Farming", "Stop Farming", "Selected: Level  •  Weapon: Melee", function(shouldStart)
+        if shouldStart then M.startMode(M.farmMode) else M.stopAll() end
+    end)
+
+    UI.section(page, "WEAPON & FARM SETTINGS")
+    UI.segmented(page, "Weapon Farm", { "Melee", "Sword", "Gun", "Fruit" }, M.config.equipType, function(w)
+        M.config.equipType = w
+        M.config.equip = true
+        local active = (M._farmAction and M._farmAction.IsActive()) or false
+        M._syncFarmUI(M.farmMode, active)
+    end)
     UI.slider(page, "Height offset", "Studs above the mob", 0, 40, M.config.heightOffset, function(v) M.config.heightOffset = v end)
     UI.toggle(page, "Bring mob", "Stack mobs on one spot under you", false, function(s) M.config.bring = s end)
-    UI.dropdown(page, "Auto equip", "Weapon to equip while farming", { "Melee", "Sword", "Gun", "Fruit" }, function(s) M.config.equipType = s end)
-    UI.toggle(page, "Auto equip on", "Equip the chosen weapon to farm with", false, function(s) M.config.equip = s end)
 
-    local function buildSeaFarm(seaTag, mobs, bosses, saber, materials)
+    local function buildSeaFarm(seaTag, mobs, bosses, materials)
         local g = UI.group(page, seaTag)
+        UI.section(g, "TARGETS (" .. seaTag:upper() .. ")")
         local labels = { "Auto (by level)" }
         for _, q in ipairs(mobs) do labels[#labels + 1] = q.label end
-        UI.dropdown(g, "Quest", "Target mob (Auto = by your level)", labels, function(sel)
+        UI.dropdown(g, "Quest", "Target mob for Level mode (Auto = by level)", labels, function(sel)
             if sel == "Auto (by level)" then M.selected = nil
             else for _, q in ipairs(mobs) do if q.label == sel then M.selected = q; break end end end
             M._curKey = nil
         end)
 
-        UI.section(g, "BOSS")
         local bl = {}
         for _, b in ipairs(bosses) do bl[#bl + 1] = ("%s (Lv %d)"):format(b.name, b.level) end
-        UI.dropdown(g, "Boss", "Boss to farm (long respawn)", bl, function(sel)
+        UI.dropdown(g, "Boss", "Target boss for Boss mode (incl. Saber Expert)", bl, function(sel)
             for _, b in ipairs(bosses) do if ("%s (Lv %d)"):format(b.name, b.level) == sel then M.selectedBoss = b; break end end
         end)
-        if saber then
-            UI.toggle(g, "Auto Saber", "Farm the Saber Expert to unlock the Saber", false, function(s)
-                if s then for _, b in ipairs(bosses) do if b.name == "Saber Expert" then M.selectedBoss = b; break end end end
-                M.setBossFarm(s)
-            end)
-        end
 
         if materials then
-            UI.section(g, "MATERIALS")
             local mlabels = {}
             for _, m in ipairs(materials) do mlabels[#mlabels + 1] = m.mat .. "  (" .. m.mob .. ")" end
-            UI.dropdown(g, "Material", "Material to farm (its source mob)", mlabels, function(sel)
+            UI.dropdown(g, "Material", "Target material for Material mode", mlabels, function(sel)
                 for _, m in ipairs(materials) do if (m.mat .. "  (" .. m.mob .. ")") == sel then M._matMob = m.mob; break end end
             end)
-            UI.toggle(g, "Material Farm", "Farm the source mob of the selected material", false, function(s) M.setMaterialFarm(s) end)
         end
     end
 
-    buildSeaFarm("Sea1", M.sea1, M.bosses, true, nil)
-    buildSeaFarm("Sea2", M.sea2, M.bosses2, false, M.sea2materials)
-    buildSeaFarm("Sea3", M.sea3, M.bosses3, false, M.sea3materials)
-    UI.toggle(page, "Farm Boss", "Go to the selected boss and kill it on respawn", false, function(s) M.setBossFarm(s) end)
+    buildSeaFarm("Sea1", M.sea1, M.bosses, nil)
+    buildSeaFarm("Sea2", M.sea2, M.bosses2, M.sea2materials)
+    buildSeaFarm("Sea3", M.sea3, M.bosses3, M.sea3materials)
 
-    UI.section(page, "STATS")
+    UI.section(page, "AUTO STATS")
     UI.dropdown(page, "Stat", "Stat to level up", M.stats, function(s) M.config.stat = s end)
     UI.slider(page, "Amount", "Points per add", 1, 100, M.config.statAmount, function(v) M.config.statAmount = v end)
     UI.toggle(page, "Auto add points", "Spend points continuously", false, function(s) M.setStatAuto(s) end)
@@ -2932,10 +3258,15 @@ local function remotes()
     return _remotes
 end
 function M.hakiLoop()
-    if M._hakiRunning or not M._core then return end
-    M._hakiRunning = true
-    M._core.spawn(function()
-        while M.config.ken or M.config.buso do
+    if not M._core then return end
+    if M.config.ken or M.config.buso then
+        M._hakiRunning = true
+        M._core.schedule("player.haki", 0.5, function()
+            if not (M.config.ken or M.config.buso) then
+                M._hakiRunning = false
+                M._core.cancelTask("player.haki")
+                return
+            end
             local ch = LP.Character
             local r = remotes()
             if ch and r then
@@ -2950,10 +3281,11 @@ function M.hakiLoop()
                     if cf then pcall(function() cf:InvokeServer("Buso") end) end
                 end
             end
-            task.wait(0.5)
-        end
+        end)
+    else
         M._hakiRunning = false
-    end)
+        M._core.cancelTask("player.haki")
+    end
 end
 function M.setKen(on)
     M.config.ken = on
@@ -2994,10 +3326,13 @@ function M.init(Core, UI)
         end)
     end))
 
-    local page = UI.page("Misc")
+    local espPage = UI.page("ESP")
+    if espPage then
+        UI.section(espPage, "PLAYERS")
+        UI.toggle(espPage, "Player ESP", "Highlight players and show distance", true, function(s) M.setESP(s) end)
+    end
 
-    UI.section(page, "PLAYER & ESP")
-    UI.toggle(page, "Player ESP", "Highlight players and show distance", true, function(s) M.setESP(s) end)
+    local page = UI.page("Settings")
 
     UI.section(page, "MOBILITY")
     UI.toggle(page, "NoClip", "Walk through walls", false, function(s) M.config.noclip = s end)
@@ -3178,11 +3513,9 @@ end
 
 function M.setSnipe(on)
     M._snipe = on
-    M._snipeGen = (M._snipeGen or 0) + 1
-    if not (on and M._core) then return end
-    local gen = M._snipeGen
-    M._core.spawn(function()
-        while M._snipe and M._snipeGen == gen do
+    if not M._core then return end
+    if on then
+        M._core.schedule("fruits.snipe", function() return M.config.storePoll end, function()
             if M.selectedFruit then
                 for _, v in pairs(M.getStock()) do
                     if type(v) == "table" and v.OnSale and v.ColorName == M.selectedFruit then
@@ -3191,9 +3524,10 @@ function M.setSnipe(on)
                     end
                 end
             end
-            task.wait(M.config.storePoll)
-        end
-    end)
+        end)
+    else
+        M._core.cancelTask("fruits.snipe")
+    end
 end
 
 function M.storeHeld()
@@ -3218,12 +3552,14 @@ end
 
 function M.setStore(on)
     M._store = on
-    M._storeGen = (M._storeGen or 0) + 1
-    if not (on and M._core) then return end
-    local gen = M._storeGen
-    M._core.spawn(function()
-        while M._store and M._storeGen == gen do M.storeHeld(); task.wait(M.config.storeHandPoll) end
-    end)
+    if not M._core then return end
+    if on then
+        M._core.schedule("fruits.store", function() return M.config.storeHandPoll end, function()
+            M.storeHeld()
+        end)
+    else
+        M._core.cancelTask("fruits.store")
+    end
 end
 
 local function dealerName()
@@ -3388,22 +3724,20 @@ function M.collectNearestOnce()
 end
 
 function M.setCollect(on)
+    local tp = teleport()
+    if tp and tp.autoCancel then tp.autoCancel() end
     M._collect = on
-    M._collectGen = (M._collectGen or 0) + 1
-    if not (on and M._core) then return end
-    local gen = M._collectGen
-    M._core.spawn(function()
-        while M._collect and M._collectGen == gen do
+    if not M._core then return end
+    if on then
+        M._core.schedule("fruits.collect", 0.6, function()
             local farm = M._core.modules.farm
-            if farm and farm._farmOn then
-                task.wait(0.5)
-            elseif M.collectNearestOnce() then
-                task.wait(0.5)
-            else
-                task.wait(0.8)
+            if not (farm and (farm._farmOn or farm._boneOn or farm._bossOn or farm._nearestOn)) then
+                M.collectNearestOnce()
             end
-        end
-    end)
+        end)
+    else
+        M._core.cancelTask("fruits.collect")
+    end
 end
 
 M._chestCache, M._chestCacheAt = nil, 0
@@ -3429,6 +3763,8 @@ function M.chests(forceRefresh)
 end
 
 function M.setChestFarm(on)
+    local tp0 = teleport()
+    if tp0 and tp0.autoCancel then tp0.autoCancel() end
     M._chestOn = on
     M._chestGen = (M._chestGen or 0) + 1
     M._collected = setmetatable({}, { __mode = "k" })
@@ -3466,34 +3802,30 @@ end
 
 function M.setChestESP(on)
     M._chestEspOn = on
-    M._chestEspGen = (M._chestEspGen or 0) + 1
     if not on then
+        if M._core then M._core.cancelTask("fruits.chestEsp") end
         for _, hl in pairs(M._chestEsp) do pcall(function() hl:Destroy() end) end
         M._chestEsp = {}
         return
     end
     if not M._core then return end
-    local gen = M._chestEspGen
-    M._core.spawn(function()
-        local first = true
-        while M._chestEspOn and M._chestEspGen == gen do
-            local list = M.chests()
-            local live = {}
-            if first and M._ui then M._ui.notify(#list .. " chest(s) found"); first = false end
-            for _, ch in ipairs(list) do
-                live[ch.model] = true
-                if not M._chestEsp[ch.model] then
-                    local hl = Instance.new("Highlight")
-                    hl.FillColor = Color3.fromRGB(255, 210, 60)
-                    hl.OutlineColor = Color3.fromRGB(255, 255, 255)
-                    hl.Adornee = ch.model; hl.Parent = ch.model
-                    M._chestEsp[ch.model] = hl
-                end
+    local first = true
+    M._core.schedule("fruits.chestEsp", 2, function()
+        local list = M.chests()
+        local live = {}
+        if first and M._ui then M._ui.notify(#list .. " chest(s) found"); first = false end
+        for _, ch in ipairs(list) do
+            live[ch.model] = true
+            if not M._chestEsp[ch.model] then
+                local hl = Instance.new("Highlight")
+                hl.FillColor = Color3.fromRGB(255, 210, 60)
+                hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+                hl.Adornee = ch.model; hl.Parent = ch.model
+                M._chestEsp[ch.model] = hl
             end
-            for m, hl in pairs(M._chestEsp) do
-                if not live[m] or not m.Parent then pcall(function() hl:Destroy() end); M._chestEsp[m] = nil end
-            end
-            task.wait(2)
+        end
+        for m, hl in pairs(M._chestEsp) do
+            if not live[m] or not m.Parent then pcall(function() hl:Destroy() end); M._chestEsp[m] = nil end
         end
     end)
 end
@@ -3508,7 +3840,6 @@ function M.init(Core, UI)
 
     local fp = UI.page("Fruits")
     UI.section(fp, "WORLD FRUITS")
-    UI.toggle(fp, "Fruit ESP", "Highlight fruits on the ground", false, function(s) M.setFruitESP(s) end)
     UI.toggle(fp, "Grab Fruit", "Pick up the nearest ground fruit", false, function(s) M.setCollect(s) end)
     UI.toggle(fp, "Fruit Store", "Auto-store fruits in your bar", false, function(s) M.setStore(s) end)
 
@@ -3527,10 +3858,12 @@ function M.init(Core, UI)
     UI.button(fp, "Awaken all abilities", "Buy every awakening for your held fruit (uses fragments)", function() M.awakenAll() end)
     UI.button(fp, "Awaken menu", "Open the awakening menu (full awaken needs a raid)", function() M.openAwakening() end)
 
-    local mp = UI.page("Farm")
-    UI.section(mp, "CHESTS")
-    UI.toggle(mp, "Chest ESP", "Highlight chests on the map", false, function(s) M.setChestESP(s) end)
-    UI.toggle(mp, "Auto collect chests", "Teleport chest to chest (nearest first)", false, function(s) M.setChestFarm(s) end)
+    local espPage = UI.page("ESP")
+    if espPage then
+        UI.section(espPage, "WORLD OBJECTS")
+        UI.toggle(espPage, "Fruit ESP", "Highlight fruits on the ground", false, function(s) M.setFruitESP(s) end)
+        UI.toggle(espPage, "Chest ESP", "Highlight chests on the map", false, function(s) M.setChestESP(s) end)
+    end
 
     Core.register("fruits", M)
     return M
@@ -3614,11 +3947,9 @@ end
 
 function M.setAutoLegendary(on)
     M._legendaryOn = on
-    M._legendaryGen = (M._legendaryGen or 0) + 1
-    if not (on and M._core) then return end
-    local gen = M._legendaryGen
-    M._core.spawn(function()
-        while M._legendaryOn and M._legendaryGen == gen do
+    if not M._core then return end
+    if on then
+        M._core.schedule("shop.legendary", 4, function()
             local name = M.legendaryOnSale()
             if name and (M._legendaryWant == "Any" or name == M._legendaryWant) then
                 local res = M.buyLegendary()
@@ -3628,12 +3959,14 @@ function M.setAutoLegendary(on)
                 elseif res == 2 then
                     if M._ui then M._ui.notify("Already own: " .. name) end
                     M._legendaryOn = false
+                    M._core.cancelTask("shop.legendary")
                     if M._legendaryToggle then M._legendaryToggle.Set(false) end
                 end
             end
-            task.wait(4)
-        end
-    end)
+        end)
+    else
+        M._core.cancelTask("shop.legendary")
+    end
 end
 
 M.iceCastle = Vector3.new(6062.3, 155.3, -6880.9)
@@ -3653,33 +3986,33 @@ local function rengokuDetection()
 end
 
 function M.setRengoku(on)
+    local tp = M._core and M._core.modules.teleport
+    if tp and tp.autoCancel then tp.autoCancel() end
     M._rengokuOn = on and true or false
-    M._rengokuGen = (M._rengokuGen or 0) + 1
-    if not (M._rengokuOn and M._core) then return end
+    if not M._core then return end
+    if not M._rengokuOn then
+        M._core.cancelTask("shop.rengoku")
+        return
+    end
     local c = commF()
     if not c then if M._ui then M._ui.notify("Remote missing") end return end
-    local gen = M._rengokuGen
     M._rengokuScanAt = 0
-    M._core.spawn(function()
-        local tp = M._core.modules.teleport
-        while M._rengokuOn and M._rengokuGen == gen do
-            local part = rengokuDetection()
-            if part then
-                if tp then tp.go(part.Position + Vector3.new(0, 2, 0)) end
-                task.wait(0.8)
-                local ok, res = pcall(function() return c:InvokeServer("OpenRengoku") end)
-                if M._core then M._core.info("OpenRengoku", "ok=" .. tostring(ok), tostring(res)) end
-                if ok and res then
-                    if M._ui then M._ui.notify("Rengoku chest opened") end
-                    M._rengokuOn = false
-                    if M._rengokuToggle then M._rengokuToggle.Set(false) end
-                    return
-                end
-            else
-                if tp then tp.go(M.iceCastle + Vector3.new(0, 40, 0)) end
-                if M._ui then M._ui.notify("Locating Rengoku chest...") end
+    M._core.schedule("shop.rengoku", 1.5, function()
+        local part = rengokuDetection()
+        if part then
+            if tp then tp.go(part.Position + Vector3.new(0, 2, 0)) end
+            task.wait(0.8)
+            local ok, res = pcall(function() return c:InvokeServer("OpenRengoku") end)
+            if M._core then M._core.info("OpenRengoku", "ok=" .. tostring(ok), tostring(res)) end
+            if ok and res then
+                if M._ui then M._ui.notify("Rengoku chest opened") end
+                M._rengokuOn = false
+                M._core.cancelTask("shop.rengoku")
+                if M._rengokuToggle then M._rengokuToggle.Set(false) end
             end
-            task.wait(1.5)
+        else
+            if tp then tp.go(M.iceCastle + Vector3.new(0, 40, 0)) end
+            if M._ui then M._ui.notify("Locating Rengoku chest...") end
         end
     end)
 end
@@ -3905,8 +4238,13 @@ local function setClearing(on)
 end
 
 function M.setAutoRaid(on)
+    local tp0 = M._core and M._core.modules.teleport
+    if tp0 and tp0.autoCancel then tp0.autoCancel() end
     M._raidOn = on and true or false
     M._raidGen = (M._raidGen or 0) + 1
+    if M._ui and M._ui.setStatus then
+        M._ui.setStatus(M._raidOn and ("RAID: " .. M.config.element:upper()) or "IDLE", M._raidOn)
+    end
     if not M._raidOn then
         M._raidClearInit = false
         local combat = M._core and M._core.modules.combat
@@ -4019,30 +4357,33 @@ function M.init(Core, UI)
         end))
     end
 
-    local page = UI.page("Events")
-    if not page then return M end
+    local raidPage = UI.page("Raid")
+    if raidPage then
+        local raidGroup = UI.group(raidPage, "Sea2,Sea3")
+        UI.section(raidGroup, "AUTO RAID")
+        UI.dropdown(raidGroup, "Raid element", "Microchip element (your fruit to awaken)", M.elements, function(s) M.config.element = s end)
+        UI.toggle(raidGroup, "Auto Raid", "Buy chip, start the raid, then clear all waves", false, function(s) M.setAutoRaid(s) end)
+        UI.button(raidGroup, "Check raid status", "Query the raid NPC", function() local v = M.raidCheck(); if M._ui then M._ui.notify("Raid check: " .. tostring(v)) end end)
+        local statFrame = UI.section(raidGroup, "Raid: idle")
+        M._statusLbl = statFrame and statFrame:FindFirstChildWhichIsA("TextLabel")
+        function M._status(t) if M._statusLbl then M._statusLbl.Text = t end end
+    end
 
-    local raidGroup = UI.group(page, "Sea2,Sea3")
-    UI.section(raidGroup, "AUTO RAID")
-    UI.dropdown(raidGroup, "Raid element", "Microchip element (your fruit to awaken)", M.elements, function(s) M.config.element = s end)
-    UI.toggle(raidGroup, "Auto Raid", "Buy chip, start the raid, then clear all waves", false, function(s) M.setAutoRaid(s) end)
-    UI.button(raidGroup, "Check raid status", "Query the raid NPC", function() local v = M.raidCheck(); if M._ui then M._ui.notify("Raid check: " .. tostring(v)) end end)
-    local statFrame = UI.section(raidGroup, "Raid: idle")
-    M._statusLbl = statFrame and statFrame:FindFirstChildWhichIsA("TextLabel")
-    function M._status(t) if M._statusLbl then M._statusLbl.Text = t end end
+    local page = UI.page("Sea Event")
+    if page then
+        UI.section(page, "SEA EVENTS")
+        UI.button(page, "Teleport to event", "Go to the active sea event", function() M.teleportEvent() end)
+        UI.button(page, "Pull nearby levers / prompts", "Fire ProximityPrompts within 60 studs", function() M.pullLevers() end)
+        UI.button(page, "Server hop", "Rejoin the game (find another server)", function() M.serverHop() end)
 
-    UI.section(page, "SEA EVENTS")
-    UI.button(page, "Teleport to event", "Go to the active sea event", function() M.teleportEvent() end)
-    UI.button(page, "Pull nearby levers / prompts", "Fire ProximityPrompts within 60 studs", function() M.pullLevers() end)
-    UI.button(page, "Server hop", "Rejoin the game (find another server)", function() M.serverHop() end)
+        local endGroup = UI.group(page, "Sea2,Sea3")
+        UI.section(endGroup, "ELITE HUNTER")
+        UI.button(endGroup, "Claim Elite Hunter", "Trigger the elite hunter reward/quest", function() M.eliteHunter() end)
+        UI.button(endGroup, "Elite progress", "Show elite hunter progress", function() M.eliteProgress() end)
 
-    local endGroup = UI.group(page, "Sea2,Sea3")
-    UI.section(endGroup, "ELITE HUNTER")
-    UI.button(endGroup, "Claim Elite Hunter", "Trigger the elite hunter reward/quest", function() M.eliteHunter() end)
-    UI.button(endGroup, "Elite progress", "Show elite hunter progress", function() M.eliteProgress() end)
-
-    UI.section(endGroup, "LEVIATHAN")
-    UI.button(endGroup, "Open Leviathan gate", "Open the leviathan gate (if active)", function() M.leviathanGate() end)
+        UI.section(endGroup, "LEVIATHAN")
+        UI.button(endGroup, "Open Leviathan gate", "Open the leviathan gate (if active)", function() M.leviathanGate() end)
+    end
 
     Core.register("events", M)
     return M
@@ -4084,39 +4425,47 @@ end
 
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
-    local eventsPage = UI.page("Events")
-    if not eventsPage then return M end
-    local page = UI.group(eventsPage, "Sea3")
+    local raidPage = UI.page("Raid")
+    if raidPage then
+        local rg = UI.group(raidPage, "Sea3")
+        UI.section(rg, "RACE V4")
+        UI.button(rg, "Check V4 progress", "Show your Race V4 progress", function()
+            local ok, v = call("RaceV4Progress", "Check")
+            UI.notify(ok and ("V4 progress: " .. tostring(v)) or "Race remote error")
+        end)
+        UI.button(rg, "V4 trial teleport", "Teleport to your Race V4 trial", function() call("RaceV4Progress", "Teleport") end)
+        UI.button(rg, "Upgrade / Awaken race", "Buy the next race upgrade (V2/V3)", function()
+            call("UpgradeRace", "Buy", 2); UI.notify("Race upgrade requested")
+        end)
+        UI.button(rg, "Reroll race", "Reroll your race (needs a reroll item)", function()
+            call("RerollRace"); UI.notify("Race reroll requested")
+        end)
+    end
 
-    UI.section(page, "RACE V4")
-    UI.button(page, "Check V4 progress", "Show your Race V4 progress", function()
-        local ok, v = call("RaceV4Progress", "Check")
-        UI.notify(ok and ("V4 progress: " .. tostring(v)) or "Race remote error")
-    end)
-    UI.button(page, "V4 trial teleport", "Teleport to your Race V4 trial", function() call("RaceV4Progress", "Teleport") end)
-    UI.button(page, "Upgrade / Awaken race", "Buy the next race upgrade (V2/V3)", function()
-        call("UpgradeRace", "Buy", 2); UI.notify("Race upgrade requested")
-    end)
-    UI.button(page, "Reroll race", "Reroll your race (needs a reroll item)", function()
-        call("RerollRace"); UI.notify("Race reroll requested")
-    end)
-
-    UI.section(page, "SPECIAL BOSSES")
-    UI.button(page, "Spawn Cake Prince", "Summon the Cake Prince boss", function()
-        local ok = call("CakePrinceSpawner", true)
-        UI.notify(ok and "Cake Prince summoned" or "Cake Prince error")
-    end)
-    UI.toggle(page, "Auto Cake Prince", "Summon Cake Prince then farm it", false, function(s)
-        if s then call("CakePrinceSpawner", true); task.wait(0.5); if not farmBoss("Cake Prince") then UI.notify("Cake Prince not in boss list") end
-        else local farm = Core.modules.farm; if farm then farm.setBossFarm(false) end end
-    end)
-    UI.button(page, "Talk to Indra", "Trigger rip_indra (raid boss)", function()
-        call("IndraTalk"); UI.notify("Indra triggered")
-    end)
-    UI.toggle(page, "Auto Rip Indra", "Talk to Indra then farm rip_indra", false, function(s)
-        if s then call("IndraTalk"); task.wait(0.5); if not farmBoss("rip_indra") then UI.notify("rip_indra not in boss list") end
-        else local farm = Core.modules.farm; if farm then farm.setBossFarm(false) end end
-    end)
+    local seaPage = UI.page("Sea Event")
+    if seaPage then
+        local sg = UI.group(seaPage, "Sea3")
+        UI.section(sg, "SPECIAL BOSSES")
+        UI.button(sg, "Spawn Cake Prince", "Summon the Cake Prince boss", function()
+            local ok = call("CakePrinceSpawner", true)
+            UI.notify(ok and "Cake Prince summoned" or "Cake Prince error")
+        end)
+        UI.toggle(sg, "Auto Cake Prince", "Summon Cake Prince then farm it", false, function(s)
+            local tp = Core.modules.teleport
+            if tp and tp.autoCancel then tp.autoCancel() end
+            if s then call("CakePrinceSpawner", true); task.wait(0.5); if not farmBoss("Cake Prince") then UI.notify("Cake Prince not in boss list") end
+            else local farm = Core.modules.farm; if farm then farm.setBossFarm(false) end end
+        end)
+        UI.button(sg, "Talk to Indra", "Trigger rip_indra (raid boss)", function()
+            call("IndraTalk"); UI.notify("Indra triggered")
+        end)
+        UI.toggle(sg, "Auto Rip Indra", "Talk to Indra then farm rip_indra", false, function(s)
+            local tp = Core.modules.teleport
+            if tp and tp.autoCancel then tp.autoCancel() end
+            if s then call("IndraTalk"); task.wait(0.5); if not farmBoss("rip_indra") then UI.notify("rip_indra not in boss list") end
+            else local farm = Core.modules.farm; if farm then farm.setBossFarm(false) end end
+        end)
+    end
 
     Core.register("extras", M)
     return M
@@ -4208,33 +4557,31 @@ function M.init(Core, UI)
     local function setText(lbl, key, val)
         if prev[key] ~= val then prev[key] = val; lbl.Text = val end
     end
-    Core.spawn(function()
-        while M._running do
-            local now = os.clock()
-            if now - lastSeaCheck >= 5 then
-                lastSeaCheck = now
-                if not realmMod then
-                    local okR, mod = pcall(function() return require(RS.Util.Realm) end)
-                    if okR then realmMod = mod end
-                end
-                if realmMod then
-                    local ok, sea = pcall(function() return realmMod.getCurrentSeaAsync() end)
-                    if ok and sea then M.sea = sea; UI.setSea(sea) end
-                end
+    Core.schedule("info.poll", 2, function()
+        if not M._running then Core.cancelTask("info.poll"); return end
+        local now = os.clock()
+        if now - lastSeaCheck >= 5 then
+            lastSeaCheck = now
+            if not realmMod then
+                local okR, mod = pcall(function() return require(RS.Util.Realm) end)
+                if okR then realmMod = mod end
             end
-            if UI.gui and UI.gui.Enabled and (not UI.root or UI.root.Visible) and page.Visible then
-                setText(v.sea, "sea", M.sea)
-                setText(v.uptime, "uptime", uptime())
-                setText(v.level, "level", tostring(dataVal("Level") or "?"))
-                setText(v.beli, "beli", comma(dataVal("Beli") or 0))
-                setText(v.frag, "frag", comma(dataVal("Fragments") or 0))
-                setText(v.race, "race", tostring(dataVal("Race") or "?"))
-                setText(v.fruit, "fruit", tostring(dataVal("DevilFruit") or "None"))
-                setText(v.sword, "sword", equipped("Sword"))
-                setText(v.gun, "gun", equipped("Gun"))
-                setText(v.melee, "melee", equipped("Melee"))
+            if realmMod then
+                local ok, sea = pcall(function() return realmMod.getCurrentSeaAsync() end)
+                if ok and sea then M.sea = sea; UI.setSea(sea) end
             end
-            task.wait(2)
+        end
+        if UI.gui and UI.gui.Enabled and (not UI.root or UI.root.Visible) and page.Visible then
+            setText(v.sea, "sea", M.sea)
+            setText(v.uptime, "uptime", uptime())
+            setText(v.level, "level", tostring(dataVal("Level") or "?"))
+            setText(v.beli, "beli", comma(dataVal("Beli") or 0))
+            setText(v.frag, "frag", comma(dataVal("Fragments") or 0))
+            setText(v.race, "race", tostring(dataVal("Race") or "?"))
+            setText(v.fruit, "fruit", tostring(dataVal("DevilFruit") or "None"))
+            setText(v.sword, "sword", equipped("Sword"))
+            setText(v.gun, "gun", equipped("Gun"))
+            setText(v.melee, "melee", equipped("Melee"))
         end
     end)
 
@@ -4262,14 +4609,17 @@ local UI = genv.__BF_UI or require(script.Parent.ui)
 Core.register("ui", UI)
 UI.build(Core)
 local TABS = {
-    { "Home",   "Account, loadout and script status" },
-    { "Farm",   "Level, quests, boss, material, chests, stats" },
-    { "Combat", "Attack, aura, skills, aimbot, bounty" },
-    { "Fruits", "ESP, collect, store, dealer, gacha, awaken" },
-    { "Travel", "Islands, bosses, sea travel, waypoints" },
-    { "Shop",   "Swords, guns, styles, haki, legendary" },
-    { "Events", "Raids, sea events, race V4, special bosses" },
-    { "Misc",   "Player ESP, mobility, haki, config, logs" },
+    { "Home",      "Account, loadout and script status" },
+    { "Farm",      "Unified auto farm, quests, boss, material, bones, stats" },
+    { "Combat",    "Fast attack, kill aura and auto skills" },
+    { "PvP",       "Player combat, aimbot and auto bounty" },
+    { "Fruits",    "Grab, store, dealer, gacha and awakening" },
+    { "Raid",      "Auto raid and Race V4 trials" },
+    { "Sea Event", "Sea events, elite hunter, leviathan and raid bosses" },
+    { "ESP",       "Player, fruit and chest visuals" },
+    { "Travel",    "Islands, bosses, sea travel and waypoints" },
+    { "Shop",      "Swords, guns, styles, haki and legendary" },
+    { "Settings",  "Mobility, haki, tween, config and logs" },
 }
 for _, t in ipairs(TABS) do UI.addTab(t[1], t[2], t[3]) end
 
@@ -4293,7 +4643,7 @@ local Info = genv.__BF_INFO or require(script.Parent.info)
 Info.init(Core, UI)
 
 do
-    local page = UI.page("Misc")
+    local page = UI.page("Settings")
     UI.section(page, "CONFIG")
     local nameBox = UI.textbox(page, "Config name...")
     UI.button(page, "Save config", "Save current settings under this name", function()
