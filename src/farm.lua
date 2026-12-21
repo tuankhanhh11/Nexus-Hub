@@ -269,7 +269,13 @@ M._statAuto, M._farmOn, M._bossOn, M._nearestOn, M._warn = false, false, false, 
 M._curKey, M._target = nil, nil
 M._killCount, M._killReq, M._prevAlive = 0, 8, nil
 
-local function commF() local r = RS:FindFirstChild("Remotes"); return r and r:FindFirstChild("CommF_") end
+local _commF
+local function commF()
+    if _commF and _commF.Parent then return _commF end
+    local r = RS:FindFirstChild("Remotes")
+    _commF = r and r:FindFirstChild("CommF_")
+    return _commF
+end
 local function hrp() local ch = LP.Character; return ch and ch:FindFirstChild("HumanoidRootPart") end
 
 function M.playerLevel()
@@ -368,12 +374,18 @@ function M.addPoint(stat, amount)
     if M._core then M._core.info("AddPoint", stat, amount) end
 end
 
-local function loop(flag, fn, interval)
+local function loop(flag, genKey, fn, interval)
     if not M._core then return end
-    M._core.spawn(function() while M[flag] do fn(); task.wait(interval) end end)
+    M[genKey] = (M[genKey] or 0) + 1
+    local gen = M[genKey]
+    M._core.spawn(function() while M[flag] and M[genKey] == gen do fn(); task.wait(interval) end end)
 end
 
-function M.setStatAuto(on) M._statAuto = on; if on then loop("_statAuto", function() M.addPoint() end, 1) end end
+function M.setStatAuto(on)
+    M._statAuto = on
+    if on then loop("_statAuto", "_statGen", function() M.addPoint() end, 1)
+    else M._statGen = (M._statGen or 0) + 1 end
+end
 
 function M._farmStep(combat, teleport)
     local q = M.selected or M.bestForLevel()
@@ -409,11 +421,23 @@ function M._farmStep(combat, teleport)
         M.startQuest()
     end
 
-    local target = M.nearestMob(q.mob)
+    local target
+    local h = hrp()
+    if h and #list > 0 then
+        local bestD, myPos = nil, h.Position
+        for _, e in ipairs(list) do
+            local ep = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+            if ep then
+                local d = (ep.Position - myPos).Magnitude
+                if not bestD or d < bestD then target, bestD = e, d end
+            end
+        end
+    elseif #list > 0 then
+        target = list[1]
+    end
     if target and teleport and combat then
         if target ~= M._target then M._target = target end
         local part = target:FindFirstChild("HumanoidRootPart") or target.PrimaryPart
-        local h = hrp()
         if M.config.bring then
             if not M._anchor and part and h then
                 if (part.Position - h.Position).Magnitude > M.config.hoverRange then
@@ -428,7 +452,7 @@ function M._farmStep(combat, teleport)
         end
         if M.config.equip then M.equipWeapon(M.config.equipType) end
         if M.config.bring then
-            for _, e in ipairs(list) do combat.attackOnce(e) end
+            combat.attackMany(list)
         else
             combat.attackOnce(target)
         end
@@ -437,13 +461,16 @@ function M._farmStep(combat, teleport)
     elseif M.config.bring and M._anchor then
         task.wait(1)
     else
-        local sp, h = M.spawns[q.mob], hrp()
+        local sp = M.spawns[q.mob]
         if sp and teleport and h then
             local dist = (h.Position - sp).Magnitude
             if dist > 150 then
                 teleport.go(sp + Vector3.new(0, M.config.heightOffset, 0))
                 -- wait the actual fly time (distance / speed) + buffer, so we attack only once arrived
-                task.wait(math.clamp(dist / ((teleport.config and teleport.config.speed) or 100), 0.3, 90) + 0.4)
+                local waitTime = math.clamp(dist / ((teleport.config and teleport.config.speed) or 100), 0.3, 90) + 0.4
+                M._busyUntil = os.clock() + waitTime + 2
+                task.wait(waitTime)
+                M._busyUntil = 0
             else
                 task.wait(1.2)
             end
@@ -473,10 +500,12 @@ function M.startWatchdog()
     M._watchdogOn = true
     M._core.spawn(function()
         while M._farmOn do
-            if M._lastTick and (os.clock() - M._lastTick) > 4 then
+            local now = os.clock()
+            if M._lastTick and now > (M._busyUntil or 0) and (now - M._lastTick) > 4 then
                 if M._core then M._core.warn("farm watchdog: restarting loop") end
                 M._farmGen = (M._farmGen or 0) + 1
-                M._lastTick = os.clock()
+                M._lastTick = now
+                M._busyUntil = 0
                 M._runFarmLoop()
             end
             task.wait(2)
@@ -498,6 +527,7 @@ function M.setFarm(on)
     if on then
         M._farmGen = (M._farmGen or 0) + 1
         M._lastTick = os.clock()
+        M._busyUntil = 0
         M._runFarmLoop()
         M.startWatchdog()
     end
@@ -506,13 +536,15 @@ end
 
 function M.setNearestFarm(on)
     M._nearestOn = on
+    M._nearestGen = (M._nearestGen or 0) + 1
     if on then M._farmOn, M._bossOn = false, false end
     if not (on and M._core) then return end
+    local gen = M._nearestGen
     M._mobName, M._anchor, M._target = nil, nil, nil
     M._core.spawn(function()
         local combat, teleport = M._core.modules.combat, M._core.modules.teleport
         if combat and combat.setupHitId then combat.setupHitId() end
-        while M._nearestOn do
+        while M._nearestOn and M._nearestGen == gen do
             local target = combat and combat.nearest(1e9)
             if target and teleport and combat then
                 M._target = target
@@ -535,13 +567,15 @@ end
 
 function M.setBossFarm(on)
     M._bossOn = on
+    M._bossGen = (M._bossGen or 0) + 1
     if on then M._farmOn, M._nearestOn = false, false end
     if not (on and M._core) then return end
+    local gen = M._bossGen
     M._target = nil
     M._core.spawn(function()
         local combat, teleport = M._core.modules.combat, M._core.modules.teleport
         if combat and combat.setupHitId then combat.setupHitId() end
-        while M._bossOn do
+        while M._bossOn and M._bossGen == gen do
             local b = M.selectedBoss
             if not b then task.wait(1) else
                 local target = M.nearestMob(b.name)
@@ -599,7 +633,8 @@ end
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
 
-    Core.track(RunService.RenderStepped:Connect(function()
+    local cachedY, cachedOffset = nil, Vector3.zero
+    Core.track(RunService.Heartbeat:Connect(function()
         if not (M._farmOn or M._bossOn or M._nearestOn) then return end
         local h = hrp()
         if not h then return end
@@ -607,14 +642,20 @@ function M.init(Core, UI)
         h.AssemblyLinearVelocity = Vector3.zero
         if M._collecting then return end
 
+        local oy = M.config.heightOffset
+        if oy ~= cachedY then cachedY, cachedOffset = oy, Vector3.new(0, oy, 0) end
+
         if M.config.bring and M._anchor then
-            h.CFrame = CFrame.new(M._anchor + Vector3.new(0, M.config.heightOffset, 0))
+            h.CFrame = CFrame.new(M._anchor + cachedOffset)
             h.AssemblyLinearVelocity = Vector3.zero
-            if M._mobName then
+            local mobName = M._mobName
+            if mobName then
+                local mobLower = mobName:lower()
                 local folder = workspace:FindFirstChild("Enemies")
                 if folder then
+                    local anchorCF = CFrame.new(M._anchor)
                     for _, e in ipairs(folder:GetChildren()) do
-                        if e.Name:lower() == M._mobName:lower() then
+                        if e.Name:lower() == mobLower then
                             local hum = e:FindFirstChildOfClass("Humanoid")
                             local ep = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
                             if hum and hum.Health > 0 and ep then
@@ -624,7 +665,7 @@ function M.init(Core, UI)
                                     end
                                     M._decollided[e] = true
                                 end
-                                ep.CFrame = CFrame.new(M._anchor)
+                                ep.CFrame = anchorCF
                                 ep.AssemblyLinearVelocity = Vector3.zero
                             end
                         end
@@ -635,7 +676,7 @@ function M.init(Core, UI)
             local t = M._target
             local part = t and (t:FindFirstChild("HumanoidRootPart") or t.PrimaryPart)
             if part and (part.Position - h.Position).Magnitude < M.config.hoverRange then
-                h.CFrame = CFrame.new(part.Position + Vector3.new(0, M.config.heightOffset, 0))
+                h.CFrame = CFrame.new(part.Position + cachedOffset)
                 h.AssemblyLinearVelocity = Vector3.zero
             end
         end

@@ -2,7 +2,13 @@
 local RS = game:GetService("ReplicatedStorage")
 
 local M = {}
-local function commF() local r = RS:FindFirstChild("Remotes"); return r and r:FindFirstChild("CommF_") end
+local _commF
+local function commF()
+    if _commF and _commF.Parent then return _commF end
+    local r = RS:FindFirstChild("Remotes")
+    _commF = r and r:FindFirstChild("CommF_")
+    return _commF
+end
 local function call(action, ...)
     local c = commF(); if not c then return end
     local args = table.pack(...)

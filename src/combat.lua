@@ -35,11 +35,17 @@ M.bounty = {
 M._bountyOn, M._noStunOn = false, false
 M._bountySkip = {}
 
+local _regAtk, _regHit, _tcs
 local function net()
+    if _regAtk and _regAtk.Parent and _regHit and _regHit.Parent then
+        return _regAtk, _regHit
+    end
     local mods = RS:FindFirstChild("Modules")
     local n = mods and mods:FindFirstChild("Net")
     if not n then return end
-    return n:FindFirstChild("RE/RegisterAttack"), n:FindFirstChild("RE/RegisterHit")
+    _regAtk = n:FindFirstChild("RE/RegisterAttack")
+    _regHit = n:FindFirstChild("RE/RegisterHit")
+    return _regAtk, _regHit
 end
 local function effDelay() return M.config.fast and 0.08 or M.config.delay end
 
@@ -60,29 +66,47 @@ local function ensureNotRod()
     end
 end
 
+local _losParams = RaycastParams.new()
+_losParams.FilterType = Enum.RaycastFilterType.Exclude
+local _losFilter = { nil, nil }
 local function losClear(fromPos, part, ignore)
-    local p = RaycastParams.new()
-    p.FilterType = Enum.RaycastFilterType.Exclude
-    p.FilterDescendantsInstances = { LP.Character, ignore }
-    return workspace:Raycast(fromPos, part.Position - fromPos, p) == nil
+    _losFilter[1] = LP.Character
+    _losFilter[2] = ignore
+    _losParams.FilterDescendantsInstances = _losFilter
+    return workspace:Raycast(fromPos, part.Position - fromPos, _losParams) == nil
 end
 
 -- Steal a valid hitId from the game's own RegisterHit call. A forged id is rejected on fresh
 -- accounts, so we hook __namecall and read the real one the client sends.
+local genv = (getgenv and getgenv()) or _G
 function M.installCapture()
-    if M._hooked then return end
     if not (hookmetamethod and getnamecallmethod and checkcaller and newcclosure) then
         if M._core then M._core.warn("no hook API: hitId capture unavailable") end
         return
     end
     local _, RegisterHit = net()
+    local state = genv.__BF_CAPTURE_STATE
+    if state then
+        state.active = true
+        state.target = RegisterHit
+        state.mod = M
+        M._hooked = true
+        M._capturing = true
+        return
+    end
+    state = { active = true, target = RegisterHit, mod = M }
+    genv.__BF_CAPTURE_STATE = state
     M._capturing = true
     local old
     old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-        if M._capturing and not checkcaller() and getnamecallmethod() == "FireServer" and self == RegisterHit then
-            local a = table.pack(...)
-            if a[4] ~= nil then M.lastHitId = a[4]
-            elseif a.n == 1 and type(a[1]) == "string" then M.lastHitId = a[1] end
+        if state.active and not checkcaller() and getnamecallmethod() == "FireServer" and self == state.target then
+            local a4 = select(4, ...)
+            if a4 ~= nil then
+                state.mod.lastHitId = a4
+            elseif select("#", ...) == 1 then
+                local a1 = select(1, ...)
+                if type(a1) == "string" then state.mod.lastHitId = a1 end
+            end
         end
         return old(self, ...)
     end))
@@ -143,7 +167,13 @@ function M.nearest(range)
     return best
 end
 
+local _lastAnyScan = 0
 function M.nearestAny(range)
+    local hit = M.nearest(range or 1e9)
+    if hit then return hit end
+    local now = os.clock()
+    if now - _lastAnyScan < 1.5 then return end
+    _lastAnyScan = now
     local h = M.hrp(); if not h then return end
     local best, bestD
     for _, d in ipairs(workspace:GetDescendants()) do
@@ -215,14 +245,17 @@ function M.playersInRange(range)
     return list
 end
 function M.attackPlayersInRange(range)
-    for _, ch in ipairs(M.playersInRange(range)) do M.attackOnce(ch) end
+    local list = M.playersInRange(range)
+    if #list > 0 then M.attackMany(list) end
 end
 
 function M.setMobAuto(on)
     M._mobAuto = on and true or false
+    M._mobAutoGen = (M._mobAutoGen or 0) + 1
     if M._mobAuto and M._core then
+        local gen = M._mobAutoGen
         M._core.spawn(function()
-            while M._mobAuto do
+            while M._mobAuto and M._mobAutoGen == gen do
                 M.attackOnce(M.nearest(M.config.range))
                 task.wait(effDelay())
             end
@@ -232,9 +265,11 @@ end
 
 function M.setPlayerAuto(on)
     M._playerAuto = on and true or false
+    M._playerAutoGen = (M._playerAutoGen or 0) + 1
     if M._playerAuto and M._core then
+        local gen = M._playerAutoGen
         M._core.spawn(function()
-            while M._playerAuto do
+            while M._playerAuto and M._playerAutoGen == gen do
                 M.attackPlayersInRange(M.config.playerRange)
                 task.wait(effDelay())
             end
@@ -244,9 +279,11 @@ end
 
 function M.setAura(on)
     M._aura = on and true or false
+    M._auraGen = (M._auraGen or 0) + 1
     if M._aura and M._core then
+        local gen = M._auraGen
         M._core.spawn(function()
-            while M._aura do
+            while M._aura and M._auraGen == gen do
                 local h, folder = M.hrp(), workspace:FindFirstChild("Enemies")
                 if h and folder then
                     local list = {}
@@ -277,11 +314,13 @@ function M.pressKey(name)
 end
 function M.setAutoClick(on)
     M._autoClick = on and true or false
+    M._autoClickGen = (M._autoClickGen or 0) + 1
     if M._autoClick and M._core then
+        local gen = M._autoClickGen
         M._core.spawn(function()
-            while M._autoClick do
+            while M._autoClick and M._autoClickGen == gen do
                 for k, enabled in pairs(M.config.keys) do
-                    if not M._autoClick then break end
+                    if not M._autoClick or M._autoClickGen ~= gen then break end
                     if enabled then M.pressKey(k) end
                 end
                 task.wait(M.config.clickInterval)
@@ -292,9 +331,11 @@ end
 
 function M.setFollow(on)
     M._follow = on and true or false
+    M._followGen = (M._followGen or 0) + 1
     if M._follow and M._core then
+        local gen = M._followGen
         M._core.spawn(function()
-            while M._follow do
+            while M._follow and M._followGen == gen do
                 local tp = M._core.modules.teleport
                 local ch = M.nearestPlayer()
                 local ph = ch and ch:FindFirstChild("HumanoidRootPart")
@@ -323,8 +364,13 @@ local function bountyValid(p)
     local ph = ch and ch:FindFirstChild("HumanoidRootPart")
     if not (hum and ph and hum.Health > 0) then return false end
     if M.bounty.noFriends then
-        local ok, f = pcall(function() return LP:IsFriendsWith(p.UserId) end)
-        if ok and f then return false end
+        M._friendCache = M._friendCache or {}
+        local cached = M._friendCache[p.UserId]
+        if cached == nil then
+            local ok, f = pcall(function() return LP:IsFriendsWith(p.UserId) end)
+            if ok then cached = f and true or false; M._friendCache[p.UserId] = cached end
+        end
+        if cached then return false end
     end
     if M.bounty.noCup and holdingCup(ch) then return false end
     if M.bounty.team ~= "Both" and p.Team and p.Team.Name:lower():find(M.bounty.team:lower()) == nil then return false end
@@ -347,9 +393,9 @@ local function pickBounty()
 end
 function M.chat(msg)
     pcall(function()
-        local TCS = game:GetService("TextChatService")
-        if TCS.ChatVersion == Enum.ChatVersion.TextChatService then
-            TCS.TextChannels.RBXGeneral:SendAsync(msg)
+        _tcs = _tcs or game:GetService("TextChatService")
+        if _tcs.ChatVersion == Enum.ChatVersion.TextChatService then
+            _tcs.TextChannels.RBXGeneral:SendAsync(msg)
         else
             RS.DefaultChatSystemChatEvents.SayMessageRequest:FireServer(msg, "All")
         end
@@ -357,9 +403,11 @@ function M.chat(msg)
 end
 function M.setNoStun(on)
     M._noStunOn = on and true or false
+    M._noStunGen = (M._noStunGen or 0) + 1
     if M._noStunOn and M._core then
+        local gen = M._noStunGen
         M._core.spawn(function()
-            while M._noStunOn do
+            while M._noStunOn and M._noStunGen == gen do
                 local ch = LP.Character
                 local hum = ch and ch:FindFirstChildOfClass("Humanoid")
                 if ch and hum then
@@ -375,10 +423,12 @@ function M.setNoStun(on)
 end
 function M.setBounty(on)
     M._bountyOn = on and true or false
+    M._bountyGen = (M._bountyGen or 0) + 1
     if not (M._bountyOn and M._core) then return end
+    local gen = M._bountyGen
     M._core.spawn(function()
         local tp = M._core.modules.teleport
-        while M._bountyOn do
+        while M._bountyOn and M._bountyGen == gen do
             if myHealthPct() < M.bounty.safePct then
                 local h = M.hrp()
                 if tp and h then tp.go(h.Position + Vector3.new(0, 220, 0)) end
@@ -388,7 +438,7 @@ function M.setBounty(on)
                 local target = pickBounty()
                 if not target then task.wait(0.5) else
                     local start = os.clock()
-                    while M._bountyOn and (os.clock() - start) < M.bounty.maxTime do
+                    while M._bountyOn and M._bountyGen == gen and (os.clock() - start) < M.bounty.maxTime do
                         if myHealthPct() < M.bounty.safePct then break end
                         local ch = target.Character
                         local hum = ch and ch:FindFirstChildOfClass("Humanoid")
@@ -414,6 +464,9 @@ function M.stop()
     M._mobAuto, M._playerAuto, M._aura, M._autoClick, M._follow, M._capturing = false, false, false, false, false, false
     M._bountyOn, M._noStunOn = false, false
     M.config.aim, M.config.spectate = false, false
+    if genv.__BF_CAPTURE_STATE and genv.__BF_CAPTURE_STATE.mod == M then
+        genv.__BF_CAPTURE_STATE.active = false
+    end
     local cam = workspace.CurrentCamera
     local myHum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
     if cam and myHum then cam.CameraSubject = myHum end

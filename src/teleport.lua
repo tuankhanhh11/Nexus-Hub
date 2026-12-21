@@ -1,5 +1,6 @@
 -- Teleport: CFrame-tween fly, island/boss lists per sea, waypoints, auto sea travel.
 local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
 local RunService = game:GetService("RunService")
 local LP = Players.LocalPlayer
@@ -7,6 +8,8 @@ local LP = Players.LocalPlayer
 local M = {}
 M.config = { speed = 200 }   -- studs/s; 200 suits the huge Sea 3 map. Drop to ~100 if anti-cheat kicks/loopbacks.
 M._tween = nil
+M._tweenConn = nil
+M._charParts = {}
 M.waypoints = {}
 
 M.islands = {
@@ -88,7 +91,10 @@ M.bosses = {
 }
 
 function M.hrp() local ch = LP and LP.Character; return ch and ch:FindFirstChild("HumanoidRootPart") end
-function M.cancel() if M._tween then pcall(function() M._tween:Cancel() end); M._tween = nil end end
+function M.cancel()
+    if M._tweenConn then pcall(function() M._tweenConn:Disconnect() end); M._tweenConn = nil end
+    if M._tween then pcall(function() M._tween:Cancel() end); M._tween = nil end
+end
 
 function M.go(pos)
     local hrp = M.hrp()
@@ -98,7 +104,12 @@ function M.go(pos)
     M.cancel()
     local tw = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), { CFrame = CFrame.new(pos) })
     M._tween = tw
-    tw.Completed:Connect(function() if M._tween == tw then M._tween = nil end end)
+    M._tweenConn = tw.Completed:Connect(function()
+        if M._tween == tw then
+            M._tween = nil
+            if M._tweenConn then M._tweenConn:Disconnect(); M._tweenConn = nil end
+        end
+    end)
     tw:Play()
     if M._core then M._core.info("fly ->", pos) end
     return tw
@@ -106,9 +117,12 @@ end
 
 M.secondSea = { captain = Vector3.new(-1130.2, 9.2, 1714.9), level = 700 }
 
+local _commF
 local function commF()
-    local r = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
-    return r and r:FindFirstChild("CommF_")
+    if _commF and _commF.Parent then return _commF end
+    local r = RS:FindFirstChild("Remotes")
+    _commF = r and r:FindFirstChild("CommF_")
+    return _commF
 end
 local function playerLevel()
     local ok, lv = pcall(function() return LP.Data.Level.Value end)
@@ -178,16 +192,42 @@ function M.stop() M.cancel(); M._seaOn, M._sea3On = false, false end
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
 
+    local charConns = {}
+    local function clearCharConns()
+        for i = 1, #charConns do pcall(function() charConns[i]:Disconnect() end) end
+        charConns = {}
+    end
+    local function bindCharParts(ch)
+        clearCharConns()
+        local parts = {}
+        M._charParts = parts
+        if not ch then return end
+        for _, d in ipairs(ch:GetDescendants()) do
+            if d:IsA("BasePart") then parts[#parts + 1] = d end
+        end
+        charConns[#charConns + 1] = ch.DescendantAdded:Connect(function(d)
+            if d:IsA("BasePart") then parts[#parts + 1] = d end
+        end)
+        charConns[#charConns + 1] = ch.DescendantRemoving:Connect(function(d)
+            for i = #parts, 1, -1 do
+                if parts[i] == d then table.remove(parts, i); break end
+            end
+        end)
+    end
+    bindCharParts(LP.Character)
+    Core.track(LP.CharacterAdded:Connect(bindCharParts))
+    Core.onCleanup(clearCharConns)
+
     -- During a tween: zero velocity + noclip. Never Anchor the char — BF then rejects every hit.
     Core.track(RunService.Heartbeat:Connect(function()
         if M._tween then
             local ch = LP.Character
             local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
             if hrp then hrp.AssemblyLinearVelocity = Vector3.zero end
-            if ch then
-                for _, part in ipairs(ch:GetDescendants()) do
-                    if part:IsA("BasePart") and part.CanCollide then part.CanCollide = false end
-                end
+            local parts = M._charParts
+            for i = 1, #parts do
+                local part = parts[i]
+                if part.Parent and part.CanCollide then part.CanCollide = false end
             end
         end
     end))

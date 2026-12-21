@@ -70,20 +70,39 @@ function M.init(Core, UI)
     v.version.Text = M.VERSION
     v.executor.Text = executorName()
 
+    M._running = true
+    local realmMod
+    local lastSeaCheck = 0
+    local prev = {}
+    local function setText(lbl, key, val)
+        if prev[key] ~= val then prev[key] = val; lbl.Text = val end
+    end
     Core.spawn(function()
-        while true do
-            local ok, sea = pcall(function() return require(RS.Util.Realm).getCurrentSeaAsync() end)
-            if ok and sea then M.sea = sea; UI.setSea(sea) end
-            v.sea.Text = M.sea
-            v.uptime.Text = uptime()
-            v.level.Text = tostring(dataVal("Level") or "?")
-            v.beli.Text = comma(dataVal("Beli") or 0)
-            v.frag.Text = comma(dataVal("Fragments") or 0)
-            v.race.Text = tostring(dataVal("Race") or "?")
-            v.fruit.Text = tostring(dataVal("DevilFruit") or "None")
-            v.sword.Text = equipped("Sword")
-            v.gun.Text = equipped("Gun")
-            v.melee.Text = equipped("Melee")
+        while M._running do
+            local now = os.clock()
+            if now - lastSeaCheck >= 5 then
+                lastSeaCheck = now
+                if not realmMod then
+                    local okR, mod = pcall(function() return require(RS.Util.Realm) end)
+                    if okR then realmMod = mod end
+                end
+                if realmMod then
+                    local ok, sea = pcall(function() return realmMod.getCurrentSeaAsync() end)
+                    if ok and sea then M.sea = sea; UI.setSea(sea) end
+                end
+            end
+            if UI.gui and UI.gui.Enabled and (not UI.root or UI.root.Visible) and page.Visible then
+                setText(v.sea, "sea", M.sea)
+                setText(v.uptime, "uptime", uptime())
+                setText(v.level, "level", tostring(dataVal("Level") or "?"))
+                setText(v.beli, "beli", comma(dataVal("Beli") or 0))
+                setText(v.frag, "frag", comma(dataVal("Fragments") or 0))
+                setText(v.race, "race", tostring(dataVal("Race") or "?"))
+                setText(v.fruit, "fruit", tostring(dataVal("DevilFruit") or "None"))
+                setText(v.sword, "sword", equipped("Sword"))
+                setText(v.gun, "gun", equipped("Gun"))
+                setText(v.melee, "melee", equipped("Melee"))
+            end
             task.wait(2)
         end
     end)
@@ -91,5 +110,7 @@ function M.init(Core, UI)
     Core.register("info", M)
     return M
 end
+
+function M.stop() M._running = false end
 
 return M

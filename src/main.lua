@@ -6,7 +6,7 @@ if genv.BF then genv.BF.unload() end
 local Core = genv.__BF_CORE or require(script.Parent.core)
 genv.BF = Core
 
-Core.configure({ verbose = true })
+Core.configure({ verbose = false })
 Core.info("core loaded")
 
 local UI = genv.__BF_UI or require(script.Parent.ui)
@@ -79,6 +79,7 @@ do
 end
 
 if Core.loadLastConfig() then Core.info("last config restored") end
+if UI.flushDefaults then UI.flushDefaults() end
 
 Core.info("all modules loaded")
 return Core

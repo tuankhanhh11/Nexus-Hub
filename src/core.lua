@@ -4,10 +4,12 @@ Core.config = {}
 Core.logs = {}
 Core._conns = {}
 Core._threads = {}
+Core._threadSet = {}
 Core._cleanups = {}
 Core.modules = {}
 
 local LOG_CAP = 2000
+local _logHead, _logCount = 1, 0
 local spawn = (task and task.spawn) or function(f, ...) return coroutine.wrap(f)(...) end
 local cancel = task and task.cancel
 
@@ -27,8 +29,16 @@ function Core.log(level, ...)
     for i = 1, n do parts[i] = tostring((select(i, ...))) end
     local msg = table.concat(parts, " ")
     local now = (os.clock and os.clock()) or 0
-    Core.logs[#Core.logs + 1] = { t = now, level = level, msg = msg }
-    if #Core.logs > LOG_CAP then table.remove(Core.logs, 1) end
+    if _logCount > 0 and next(Core.logs) == nil then _logHead, _logCount = 1, 0 end
+    local idx
+    if _logCount < LOG_CAP then
+        _logCount = _logCount + 1
+        idx = ((_logHead + _logCount - 2) % LOG_CAP) + 1
+    else
+        idx = _logHead
+        _logHead = (_logHead % LOG_CAP) + 1
+    end
+    Core.logs[idx] = { t = now, level = level, msg = msg }
     if Core.config.verbose then print(("%s %s: %s"):format(Core.config.prefix, level, msg)) end
     if Core.config.logToFile and writefile and appendfile then
         pcall(appendfile, "bf_script.log", ("%.2f %s %s\n"):format(now, level, msg))
@@ -38,8 +48,12 @@ end
 function Core.info(...) return Core.log("INFO", ...) end
 function Core.warn(...) return Core.log("WARN", ...) end
 function Core.dumpLogs()
-    local out = {}
-    for i, e in ipairs(Core.logs) do out[i] = ("%.2f %s %s"):format(e.t, e.level, e.msg) end
+    if _logCount > 0 and next(Core.logs) == nil then _logHead, _logCount = 1, 0 end
+    local out = table.create and table.create(_logCount) or {}
+    for i = 1, _logCount do
+        local e = Core.logs[((_logHead + i - 2) % LOG_CAP) + 1]
+        if e then out[#out + 1] = ("%.2f %s %s"):format(e.t, e.level, e.msg) end
+    end
     return table.concat(out, "\n")
 end
 
@@ -48,8 +62,15 @@ function Core.track(conn)
     return conn
 end
 function Core.spawn(fn, ...)
-    local th = spawn(fn, ...)
-    Core._threads[#Core._threads + 1] = th
+    local th, done
+    local wrapped = function(...)
+        local ok, err = pcall(fn, ...)
+        done = true
+        if th then Core._threadSet[th] = nil end
+        if not ok then Core.warn("thread error:", tostring(err)) end
+    end
+    th = spawn(wrapped, ...)
+    if not done and th and type(th) == "thread" then Core._threadSet[th] = true end
     return th
 end
 function Core.onCleanup(fn)
@@ -147,8 +168,9 @@ function Core.unload()
     end
     for _, fn in ipairs(Core._cleanups) do pcall(fn) end
     for _, c in ipairs(Core._conns) do pcall(function() c:Disconnect() end) end
+    for th in pairs(Core._threadSet) do if cancel then pcall(cancel, th) end end
     for _, th in ipairs(Core._threads) do if cancel then pcall(cancel, th) end end
-    Core._conns, Core._threads, Core._cleanups, Core.modules = {}, {}, {}, {}
+    Core._conns, Core._threads, Core._threadSet, Core._cleanups, Core.modules = {}, {}, {}, {}, {}
     Core.info("unloaded")
 end
 

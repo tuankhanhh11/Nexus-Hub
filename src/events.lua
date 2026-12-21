@@ -24,12 +24,32 @@ function M._status(_) end
 local fireprompt = fireproximityprompt or function() end
 local fireclick = fireclickdetector or function() end
 local firetouch = firetouchinterest or function() end
-local function commF() local r = RS:FindFirstChild("Remotes"); return r and r:FindFirstChild("CommF_") end
-local function spiritTree() local r = RS:FindFirstChild("Remotes"); return r and r:FindFirstChild("SpiritTree") end
-local function raidsEvent() local r = RS:FindFirstChild("Remotes"); return r and r:FindFirstChild("Raids") end
+local _remotes, _commF, _spiritTree, _raidsEvent, _hintRF
+local function getRemotes()
+    if _remotes and _remotes.Parent then return _remotes end
+    _remotes = RS:FindFirstChild("Remotes")
+    return _remotes
+end
+local function commF()
+    if _commF and _commF.Parent then return _commF end
+    local r = getRemotes(); _commF = r and r:FindFirstChild("CommF_")
+    return _commF
+end
+local function spiritTree()
+    if _spiritTree and _spiritTree.Parent then return _spiritTree end
+    local r = getRemotes(); _spiritTree = r and r:FindFirstChild("SpiritTree")
+    return _spiritTree
+end
+local function raidsEvent()
+    if _raidsEvent and _raidsEvent.Parent then return _raidsEvent end
+    local r = getRemotes(); _raidsEvent = r and r:FindFirstChild("Raids")
+    return _raidsEvent
+end
 local function hintRF()
+    if _hintRF and _hintRF.Parent then return _hintRF end
     local mods = RS:FindFirstChild("Modules"); local n = mods and mods:FindFirstChild("Net")
-    return n and n:FindFirstChild("RF/RequestNextRaidHint")
+    _hintRF = n and n:FindFirstChild("RF/RequestNextRaidHint")
+    return _hintRF
 end
 local function hrp() local ch = LP.Character; return ch and ch:FindFirstChild("HumanoidRootPart") end
 
@@ -76,22 +96,38 @@ local function firePromptsNear(pos, radius)
     end
     return n
 end
+local _raidTrigCache, _raidTrigPos
 local function triggerAround(pos, radius)
     radius = radius or 30
     local h = hrp()
     local n = 0
-    for _, d in ipairs(workspace:GetDescendants()) do
-        local ok = false
-        if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("TouchTransmitter") then
-            local part = d:FindFirstAncestorWhichIsA("BasePart") or (d.Parent and d.Parent:IsA("BasePart") and d.Parent)
-            if part and (part.Position - pos).Magnitude <= radius then ok = true
-                if d:IsA("ProximityPrompt") then pcall(fireprompt, d)
-                elseif d:IsA("ClickDetector") then pcall(fireclick, d)
-                elseif d:IsA("TouchTransmitter") and h then
-                    pcall(firetouch, part, h, 0); task.wait(0.05); pcall(firetouch, part, h, 1)
+    local list = (_raidTrigPos and (_raidTrigPos - pos).Magnitude < 5 and _raidTrigCache) or nil
+    if list then
+        local valid = true
+        for i = 1, #list do if not list[i].d.Parent then valid = false; break end end
+        if not valid then list = nil end
+    end
+    if not list then
+        list = {}
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("TouchTransmitter") then
+                local part = d:FindFirstAncestorWhichIsA("BasePart") or (d.Parent and d.Parent:IsA("BasePart") and d.Parent)
+                if part and (part.Position - pos).Magnitude <= radius then
+                    list[#list + 1] = { d = d, part = part }
                 end
-                n = n + 1
             end
+        end
+        if #list > 0 then _raidTrigCache, _raidTrigPos = list, pos end
+    end
+    for i = 1, #list do
+        local d, part = list[i].d, list[i].part
+        if d.Parent and part.Parent then
+            if d:IsA("ProximityPrompt") then pcall(fireprompt, d)
+            elseif d:IsA("ClickDetector") then pcall(fireclick, d)
+            elseif d:IsA("TouchTransmitter") and h then
+                pcall(firetouch, part, h, 0); task.wait(0.05); pcall(firetouch, part, h, 1)
+            end
+            n = n + 1
         end
     end
     return n
@@ -120,6 +156,7 @@ end
 
 function M.setAutoRaid(on)
     M._raidOn = on and true or false
+    M._raidGen = (M._raidGen or 0) + 1
     if not M._raidOn then
         M._raidClearInit = false
         local combat = M._core and M._core.modules.combat
@@ -127,11 +164,12 @@ function M.setAutoRaid(on)
         setClearing(false); return
     end
     if not M._core then return end
+    local gen = M._raidGen
     M._core.spawn(function()
         local tp = M._core.modules.teleport
-        while M._raidOn do
+        while M._raidOn and M._raidGen == gen do
             if M._inRaid then
-                setClearing(false)
+                if M._clearing then setClearing(false) end
                 local combat = M._core.modules.combat
                 if not M._raidClearInit then
                     M._raidClearInit = true
@@ -152,7 +190,7 @@ function M.setAutoRaid(on)
                 end
                 task.wait(0.35)
             else
-                setClearing(false)
+                if M._clearing then setClearing(false) end
                 if not chipTool() then M.buyChip(); task.wait(0.8) end
                 local eq = equipChip()
                 if not eq then

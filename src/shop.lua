@@ -2,7 +2,13 @@
 local RS = game:GetService("ReplicatedStorage")
 
 local M = {}
-local function commF() local r = RS:FindFirstChild("Remotes"); return r and r:FindFirstChild("CommF_") end
+local _commF
+local function commF()
+    if _commF and _commF.Parent then return _commF end
+    local r = RS:FindFirstChild("Remotes")
+    _commF = r and r:FindFirstChild("CommF_")
+    return _commF
+end
 
 function M.buy(action, arg)
     local c = commF()
@@ -66,9 +72,11 @@ end
 
 function M.setAutoLegendary(on)
     M._legendaryOn = on
+    M._legendaryGen = (M._legendaryGen or 0) + 1
     if not (on and M._core) then return end
+    local gen = M._legendaryGen
     M._core.spawn(function()
-        while M._legendaryOn do
+        while M._legendaryOn and M._legendaryGen == gen do
             local name = M.legendaryOnSale()
             if name and (M._legendaryWant == "Any" or name == M._legendaryWant) then
                 local res = M.buyLegendary()
@@ -88,27 +96,31 @@ end
 
 M.iceCastle = Vector3.new(6062.3, 155.3, -6880.9)
 M._rengokuOn = false
+M._rengokuPart, M._rengokuScanAt = nil, 0
 
 local function rengokuDetection()
+    if M._rengokuPart and M._rengokuPart.Parent then return M._rengokuPart end
+    local now = os.clock()
+    if now - M._rengokuScanAt < 5 then return nil end
+    M._rengokuScanAt = now
     local chest = workspace:FindFirstChild("RengokuChest", true)
-    if not chest then
-        local ice = workspace:FindFirstChild("IceCastle", true) or workspace:FindFirstChild("Ice Castle", true)
-        chest = ice and ice:FindFirstChild("RengokuChest", true)
-    end
     if not chest then return nil end
     local det = chest:FindFirstChild("Detection", true)
-    local part = det or (chest:IsA("BasePart") and chest) or chest:FindFirstChildWhichIsA("BasePart")
-    return part
+    M._rengokuPart = det or (chest:IsA("BasePart") and chest) or chest:FindFirstChildWhichIsA("BasePart")
+    return M._rengokuPart
 end
 
 function M.setRengoku(on)
     M._rengokuOn = on and true or false
+    M._rengokuGen = (M._rengokuGen or 0) + 1
     if not (M._rengokuOn and M._core) then return end
     local c = commF()
     if not c then if M._ui then M._ui.notify("Remote missing") end return end
+    local gen = M._rengokuGen
+    M._rengokuScanAt = 0
     M._core.spawn(function()
         local tp = M._core.modules.teleport
-        while M._rengokuOn do
+        while M._rengokuOn and M._rengokuGen == gen do
             local part = rengokuDetection()
             if part then
                 if tp then tp.go(part.Position + Vector3.new(0, 2, 0)) end

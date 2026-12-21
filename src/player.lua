@@ -51,7 +51,12 @@ function M.setESP(on)
     end
 end
 
-local function remotes() return RS:FindFirstChild("Remotes") end
+local _remotes
+local function remotes()
+    if _remotes and _remotes.Parent then return _remotes end
+    _remotes = RS:FindFirstChild("Remotes")
+    return _remotes
+end
 function M.hakiLoop()
     if M._hakiRunning or not M._core then return end
     M._hakiRunning = true
@@ -134,29 +139,69 @@ function M.init(Core, UI)
     UI.section(page, "UTILITY")
     UI.toggle(page, "Anti-AFK", "Prevent the 20-min idle kick (on by default)", true, function(s) M.setAntiAfk(s) end)
 
-    Core.track(RunService.Heartbeat:Connect(function()
+    Core.track(Players.PlayerRemoving:Connect(function(p)
+        local e = M._esp[p]
+        if e then
+            pcall(function() e.hl:Destroy(); e.bb:Destroy() end)
+            M._esp[p] = nil
+        end
+    end))
+
+    local espAcc = 0
+    Core.track(RunService.Heartbeat:Connect(function(dt)
         if not M._espOn then return end
+        espAcc = espAcc + dt
+        if espAcc < 0.15 then return end
+        espAcc = 0
         local mh = myHrp()
-        for _, p in ipairs(M.others()) do
-            local ch = p.Character
+        local myPos = mh and mh.Position
+        for _, p in ipairs(Players:GetPlayers()) do
+            local ch = p ~= LP and p.Character
             if ch then
                 local e = M._esp[p]
                 if e and e.char ~= ch then pcall(function() e.hl:Destroy(); e.bb:Destroy() end); e, M._esp[p] = nil, nil end
                 if not e then e = makeEsp(ch); M._esp[p] = e end
                 local h = hrp(ch)
-                local d = (h and mh) and math.floor((h.Position - mh.Position).Magnitude) or 0
-                e.lbl.Text = p.Name .. "\n" .. d .. "m"
+                local d = (h and myPos) and math.floor((h.Position - myPos).Magnitude) or 0
+                if e.lastDist ~= d then
+                    e.lastDist = d
+                    e.lbl.Text = p.Name .. "\n" .. d .. "m"
+                end
             end
         end
     end))
 
+    local charParts = {}
+    local charConns = {}
+    local function clearCharConns()
+        for i = 1, #charConns do pcall(function() charConns[i]:Disconnect() end) end
+        charConns = {}
+    end
+    local function bindCharParts(ch)
+        clearCharConns()
+        charParts = {}
+        if not ch then return end
+        for _, d in ipairs(ch:GetDescendants()) do
+            if d:IsA("BasePart") then charParts[#charParts + 1] = d end
+        end
+        charConns[#charConns + 1] = ch.DescendantAdded:Connect(function(d)
+            if d:IsA("BasePart") then charParts[#charParts + 1] = d end
+        end)
+        charConns[#charConns + 1] = ch.DescendantRemoving:Connect(function(d)
+            for i = #charParts, 1, -1 do
+                if charParts[i] == d then table.remove(charParts, i); break end
+            end
+        end)
+    end
+    bindCharParts(LP.Character)
+    Core.track(LP.CharacterAdded:Connect(bindCharParts))
+    Core.onCleanup(clearCharConns)
+
     Core.track(RunService.Stepped:Connect(function()
         if not M.config.noclip then return end
-        local ch = LP.Character
-        if ch then
-            for _, part in ipairs(ch:GetDescendants()) do
-                if part:IsA("BasePart") and part.CanCollide then part.CanCollide = false end
-            end
+        for i = 1, #charParts do
+            local part = charParts[i]
+            if part.Parent and part.CanCollide then part.CanCollide = false end
         end
     end))
 

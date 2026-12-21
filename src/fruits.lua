@@ -22,7 +22,13 @@ local fireprompt = fireproximityprompt or function() end
 
 local function hrp() local ch = LP.Character; return ch and ch:FindFirstChild("HumanoidRootPart") end
 local function teleport() return M._core and M._core.modules.teleport end
-local function commF() local r = RS:FindFirstChild("Remotes"); return r and r:FindFirstChild("CommF_") end
+local _commF, _gachaRF
+local function commF()
+    if _commF and _commF.Parent then return _commF end
+    local r = RS:FindFirstChild("Remotes")
+    _commF = r and r:FindFirstChild("CommF_")
+    return _commF
+end
 
 function M.getStock()
     local c = commF()
@@ -47,9 +53,11 @@ end
 
 function M.setSnipe(on)
     M._snipe = on
+    M._snipeGen = (M._snipeGen or 0) + 1
     if not (on and M._core) then return end
+    local gen = M._snipeGen
     M._core.spawn(function()
-        while M._snipe do
+        while M._snipe and M._snipeGen == gen do
             if M.selectedFruit then
                 for _, v in pairs(M.getStock()) do
                     if type(v) == "table" and v.OnSale and v.ColorName == M.selectedFruit then
@@ -85,9 +93,11 @@ end
 
 function M.setStore(on)
     M._store = on
+    M._storeGen = (M._storeGen or 0) + 1
     if not (on and M._core) then return end
+    local gen = M._storeGen
     M._core.spawn(function()
-        while M._store do M.storeHeld(); task.wait(M.config.storeHandPoll) end
+        while M._store and M._storeGen == gen do M.storeHeld(); task.wait(M.config.storeHandPoll) end
     end)
 end
 
@@ -126,9 +136,11 @@ function M.openAwakening()
 end
 
 local function gachaRF()
+    if _gachaRF and _gachaRF.Parent then return _gachaRF end
     local mods = RS:FindFirstChild("Modules")
     local n = mods and mods:FindFirstChild("Net")
-    return n and n:FindFirstChild("RF/GachaNetworkRF")
+    _gachaRF = n and n:FindFirstChild("RF/GachaNetworkRF")
+    return _gachaRF
 end
 
 function M.rollGacha()
@@ -145,9 +157,11 @@ end
 
 function M.setRandom(on)
     M._random = on
+    M._randomGen = (M._randomGen or 0) + 1
     if not (on and M._core) then return end
+    local gen = M._randomGen
     M._core.spawn(function()
-        while M._random do
+        while M._random and M._randomGen == gen do
             local ok, p = pcall(M.rollGacha)
             if M._ui then M._ui.notify("Fruit gacha roll") end
             local cd = M.config.randomCooldown
@@ -156,7 +170,7 @@ function M.setRandom(on)
                     if type(p[i]) == "number" and p[i] > 3 then cd = math.clamp(math.floor(p[i]), 30, 300); break end
                 end
             end
-            while M._random and cd > 0 do
+            while M._random and M._randomGen == gen and cd > 0 do
                 M._setStatus(("Gacha: next roll in %ds"):format(cd))
                 task.wait(1); cd = cd - 1
             end
@@ -180,14 +194,16 @@ end
 
 function M.setFruitESP(on)
     M._fruitEsp = on
+    M._fruitEspGen = (M._fruitEspGen or 0) + 1
     if not on then
         for _, e in pairs(M._fruitEspMap) do pcall(function() e.hl:Destroy(); e.bb:Destroy() end) end
         M._fruitEspMap = {}
         return
     end
     if not M._core then return end
+    local gen = M._fruitEspGen
     M._core.spawn(function()
-        while M._fruitEsp do
+        while M._fruitEsp and M._fruitEspGen == gen do
             local live, h = {}, hrp()
             for _, f in ipairs(M.groundFruits()) do
                 local part = fruitPart(f)
@@ -248,9 +264,11 @@ end
 
 function M.setCollect(on)
     M._collect = on
+    M._collectGen = (M._collectGen or 0) + 1
     if not (on and M._core) then return end
+    local gen = M._collectGen
     M._core.spawn(function()
-        while M._collect do
+        while M._collect and M._collectGen == gen do
             local farm = M._core.modules.farm
             if farm and farm._farmOn then
                 task.wait(0.5)
@@ -263,7 +281,17 @@ function M.setCollect(on)
     end)
 end
 
-function M.chests()
+M._chestCache, M._chestCacheAt = nil, 0
+function M.chests(forceRefresh)
+    local now = os.clock()
+    if not forceRefresh and M._chestCache and (now - M._chestCacheAt) < 10 then
+        local live = {}
+        for _, ch in ipairs(M._chestCache) do
+            if ch.model.Parent then live[#live + 1] = ch end
+        end
+        M._chestCache = live
+        return live
+    end
     local t = {}
     for _, d in ipairs(workspace:GetDescendants()) do
         if d:IsA("Model") and (d.Name:match("^Chest%d*$") or d.Name == "SilverChest") then
@@ -271,29 +299,39 @@ function M.chests()
             if ok then t[#t + 1] = { model = d, pos = piv } end
         end
     end
+    M._chestCache, M._chestCacheAt = t, now
     return t
 end
 
 function M.setChestFarm(on)
-    M._chestOn, M._collected = on, {}
+    M._chestOn = on
+    M._chestGen = (M._chestGen or 0) + 1
+    M._collected = setmetatable({}, { __mode = "k" })
     if not (on and M._core) then return end
+    local gen = M._chestGen
     M._core.spawn(function()
-        while M._chestOn do
+        while M._chestOn and M._chestGen == gen do
             local tp, h = teleport(), hrp()
             if not (tp and h) then task.wait(1) else
-                local pending = {}
-                for _, ch in ipairs(M.chests()) do if not M._collected[ch.model] then pending[#pending + 1] = ch end end
-                if #pending == 0 then
+                local myPos = h.Position
+                local best, bestD
+                for _, ch in ipairs(M.chests()) do
+                    if not M._collected[ch.model] then
+                        local d = (ch.pos - myPos).Magnitude
+                        if not bestD or d < bestD then best, bestD = ch, d end
+                    end
+                end
+                if not best then
                     if M._ui then M._ui.notify("No chest to collect") end
-                    M._collected = {}; task.wait(3)
+                    M._collected = setmetatable({}, { __mode = "k" })
+                    M._chestCacheAt = 0
+                    task.wait(3)
                 else
-                    table.sort(pending, function(a, b) return (a.pos - h.Position).Magnitude < (b.pos - h.Position).Magnitude end)
-                    local ch = pending[1]
-                    local dist = (ch.pos - h.Position).Magnitude
-                    tp.go(ch.pos + Vector3.new(0, 3, 0))
-                    task.wait(math.clamp(dist / 100, 0.2, 8) + 0.3)
-                    M._collected[ch.model] = true
-                    if M._core then M._core.info("chest ->", ch.model.Name) end
+                    local speed = (tp.config and tp.config.speed) or 200
+                    tp.go(best.pos + Vector3.new(0, 3, 0))
+                    task.wait(math.clamp(bestD / math.max(speed, 1), 0.2, 8) + 0.3)
+                    M._collected[best.model] = true
+                    if M._core then M._core.info("chest ->", best.model.Name) end
                     task.wait(M.config.chestCooldown)
                 end
             end
@@ -303,18 +341,22 @@ end
 
 function M.setChestESP(on)
     M._chestEspOn = on
+    M._chestEspGen = (M._chestEspGen or 0) + 1
     if not on then
         for _, hl in pairs(M._chestEsp) do pcall(function() hl:Destroy() end) end
         M._chestEsp = {}
         return
     end
     if not M._core then return end
+    local gen = M._chestEspGen
     M._core.spawn(function()
         local first = true
-        while M._chestEspOn do
+        while M._chestEspOn and M._chestEspGen == gen do
             local list = M.chests()
+            local live = {}
             if first and M._ui then M._ui.notify(#list .. " chest(s) found"); first = false end
             for _, ch in ipairs(list) do
+                live[ch.model] = true
                 if not M._chestEsp[ch.model] then
                     local hl = Instance.new("Highlight")
                     hl.FillColor = Color3.fromRGB(255, 210, 60)
@@ -322,6 +364,9 @@ function M.setChestESP(on)
                     hl.Adornee = ch.model; hl.Parent = ch.model
                     M._chestEsp[ch.model] = hl
                 end
+            end
+            for m, hl in pairs(M._chestEsp) do
+                if not live[m] or not m.Parent then pcall(function() hl:Destroy() end); M._chestEsp[m] = nil end
             end
             task.wait(2)
         end
