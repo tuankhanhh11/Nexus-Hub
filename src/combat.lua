@@ -497,29 +497,35 @@ function M.init(Core, UI)
         end
     end))
 
-    local page = UI.page("PVP")
-    UI.toggle(page, "Auto attack players", "Attack the nearby players", false, function(s) M.setPlayerAuto(s) end)
-    UI.slider(page, "Player range", "Player detection radius", 10, 200, M.config.playerRange, function(v) M.config.playerRange = v end)
+    local page = UI.page("Combat")
+    UI.section(page, "ATTACK & AURA")
+    UI.toggle(page, "Auto attack (mobs)", "Attack the nearest mob (standalone)", false, function(s) M.setMobAuto(s) end)
+    UI.slider(page, "Attack range", "Mob detection radius", 1, 300, M.config.range, function(v) M.config.range = v end)
     UI.toggle(page, "Fast attack", "Minimum delay between hits", M.config.fast, function(s) M.config.fast = s end)
-    UI.toggle(page, "Attack players while farming", "Hit nearby players during auto-farm too", M.config.targetPlayers, function(s) M.config.targetPlayers = s end)
-
-    UI.section(page, "KILL AURA")
     UI.toggle(page, "Kill aura", "Hit everything in range (mobs + players)", false, function(s) M.setAura(s) end)
     UI.slider(page, "Aura range", "Radius", 10, 200, M.config.auraRange, function(v) M.config.auraRange = v end)
     UI.toggle(page, "Line of sight", "Only hit visible targets", M.config.losCheck, function(s) M.config.losCheck = s end)
-
-    UI.section(page, "AIMBOT")
-    UI.toggle(page, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s end)
-    UI.slider(page, "Smoothness", "Lower = smoother", 3, 100, math.floor(M.config.aimSmooth * 100), function(v) M.config.aimSmooth = v / 100 end)
+    UI.toggle(page, "Attack players while farming", "Hit nearby players during auto-farm too", M.config.targetPlayers, function(s) M.config.targetPlayers = s end)
 
     UI.section(page, "AUTO SKILLS")
     UI.toggle(page, "Auto skills", "Auto-press the skill keys", false, function(s) M.setAutoClick(s) end)
+    local keyItems = {}
     for _, k in ipairs({ "Z", "X", "C", "V", "F" }) do
-        UI.toggle(page, "Key " .. k, "Include " .. k .. " in the rotation", M.config.keys[k], function(s) M.config.keys[k] = s end)
+        keyItems[#keyItems + 1] = {
+            label = k,
+            key = "Key " .. k,
+            default = M.config.keys[k],
+            cb = function(s) M.config.keys[k] = s end,
+        }
     end
+    UI.chipRow(page, "Skill keys", "Toggle keys in rotation", keyItems)
     UI.slider(page, "Skill interval (ms)", "Delay between key series", 100, 1000, math.floor(M.config.clickInterval * 1000), function(v) M.config.clickInterval = v / 1000 end)
 
-    UI.section(page, "PLAYERS")
+    UI.section(page, "PVP & AIM")
+    UI.toggle(page, "Auto attack players", "Attack the nearby players", false, function(s) M.setPlayerAuto(s) end)
+    UI.slider(page, "Player range", "Player detection radius", 10, 200, M.config.playerRange, function(v) M.config.playerRange = v end)
+    UI.toggle(page, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s end)
+    UI.slider(page, "Smoothness", "Lower = smoother", 3, 100, math.floor(M.config.aimSmooth * 100), function(v) M.config.aimSmooth = v / 100 end)
     UI.toggle(page, "Follow nearest", "Teleport onto the nearest player", false, function(s) M.setFollow(s) end)
     UI.toggle(page, "1v1 (attack target)", "Attack the followed player", false, function(s) M.config.attack1v1 = s end)
     UI.toggle(page, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s end)

@@ -13,22 +13,14 @@ local UI = genv.__BF_UI or require(script.Parent.ui)
 Core.register("ui", UI)
 UI.build(Core)
 local TABS = {
-    { "Info",     "Player and script info" },
-    { "Farm",     "Level farm and quests", "Sea1" },
-    { "Farm 2",   "Level farm and quests", "Sea2" },
-    { "Farm 3",   "Level farm and quests", "Sea3" },
-    { "PVP",      "Combat, aura, aimbot, players" },
-    { "Teleport", "Move, islands and waypoints" },
-    { "Sea",      "Sea travel and transitions", "Sea1,Sea2" },
-    { "Fruit",    "Fruit ESP, collect and dealer" },
-    { "Shop",     "Buy Sea 1 items", "Sea1" },
-    { "Shop 2",   "Buy Sea 2 items", "Sea2" },
-    { "Shop 3",   "Buy Sea 3 items", "Sea3" },
-    { "Raids/Events", "Raids, sea events, leviathan", "Sea2,Sea3" },
-    { "Extras",   "Race V4, awakening, special bosses", "Sea3" },
-    { "Player",   "Player ESP and mobility" },
-    { "Config",   "Save and restore settings" },
-    { "Logs",     "Actions and proofs" },
+    { "Home",   "Account, loadout and script status" },
+    { "Farm",   "Level, quests, boss, material, chests, stats" },
+    { "Combat", "Attack, aura, skills, aimbot, bounty" },
+    { "Fruits", "ESP, collect, store, dealer, gacha, awaken" },
+    { "Travel", "Islands, bosses, sea travel, waypoints" },
+    { "Shop",   "Swords, guns, styles, haki, legendary" },
+    { "Events", "Raids, sea events, race V4, special bosses" },
+    { "Misc",   "Player ESP, mobility, haki, config, logs" },
 }
 for _, t in ipairs(TABS) do UI.addTab(t[1], t[2], t[3]) end
 
@@ -52,28 +44,25 @@ local Info = genv.__BF_INFO or require(script.Parent.info)
 Info.init(Core, UI)
 
 do
-    local page = UI.page("Config")
+    local page = UI.page("Misc")
+    UI.section(page, "CONFIG")
     local nameBox = UI.textbox(page, "Config name...")
     UI.button(page, "Save config", "Save current settings under this name", function()
         local n = (nameBox.Text ~= "" and nameBox.Text) or "default"
         UI.notify(Core.saveNamedConfig(n) and ("Saved: " .. n) or "Save failed (executor?)")
     end)
-    UI.section(page, "LOAD (type the name above, or pick below)")
     local saved = Core.listConfigs()
     if #saved == 0 then saved = { "(type name above)" } end
-    local dd = UI.dropdown(page, "Saved", "Existing configs (at launch)", saved, function(_) end)
-    UI.button(page, "Load config", "Load the name in the box, else the dropdown", function()
+    local dd = UI.dropdown(page, "Saved", "Existing configs (auto-loads last)", saved, function(_) end)
+    UI.button(page, "Load config", "Load name in box, else selected", function()
         local n = (nameBox.Text ~= "" and nameBox.Text) or dd.Get()
         UI.notify(Core.loadNamedConfig(n) and ("Loaded: " .. n) or "Not found: " .. tostring(n))
     end)
-    UI.section(page, "Last config auto-loads on start")
-end
 
-do
-    local page = UI.page("Logs")
+    UI.section(page, "LOGS")
     local out
-    UI.button(page, "Refresh", "Reload the log buffer", function() out.Text = Core.dumpLogs() end)
-    UI.button(page, "Clear", "Empty the log buffer", function() Core.logs = {}; out.Text = "" end)
+    UI.button(page, "Refresh logs", "Reload the log buffer", function() out.Text = Core.dumpLogs() end)
+    UI.button(page, "Clear logs", "Empty the log buffer", function() Core.logs = {}; out.Text = "" end)
     out = UI.output(page)
     out.Text = Core.dumpLogs()
 end

@@ -46,26 +46,29 @@ end
 
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
-    local page = UI.page("Info")
+    local page = UI.page("Home")
     local v = {}
 
     UI.section(page, "SCRIPT")
-    v.sea = UI.stat(page, "Sea")
-    v.version = UI.stat(page, "Version")
-    v.executor = UI.stat(page, "Executor")
-    v.uptime = UI.stat(page, "Uptime")
+    local sg = UI.statGrid(page)
+    v.sea = UI.stat(sg, "Sea")
+    v.version = UI.stat(sg, "Version")
+    v.executor = UI.stat(sg, "Executor")
+    v.uptime = UI.stat(sg, "Uptime")
 
     UI.section(page, "PLAYER")
-    v.level = UI.stat(page, "Level")
-    v.beli = UI.stat(page, "Beli")
-    v.frag = UI.stat(page, "Fragments")
-    v.race = UI.stat(page, "Race")
+    local pg = UI.statGrid(page)
+    v.level = UI.stat(pg, "Level")
+    v.beli = UI.stat(pg, "Beli")
+    v.frag = UI.stat(pg, "Fragments")
+    v.race = UI.stat(pg, "Race")
 
     UI.section(page, "LOADOUT")
-    v.fruit = UI.stat(page, "Fruit")
-    v.sword = UI.stat(page, "Sword")
-    v.gun = UI.stat(page, "Gun")
-    v.melee = UI.stat(page, "Melee")
+    local lg = UI.statGrid(page)
+    v.fruit = UI.stat(lg, "Fruit")
+    v.sword = UI.stat(lg, "Sword")
+    v.gun = UI.stat(lg, "Gun")
+    v.melee = UI.stat(lg, "Melee")
 
     v.version.Text = M.VERSION
     v.executor.Text = executorName()

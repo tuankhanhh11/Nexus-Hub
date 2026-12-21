@@ -30,8 +30,9 @@ end
 
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
-    local page = UI.page("Extras")
-    if not page then return M end
+    local eventsPage = UI.page("Events")
+    if not eventsPage then return M end
+    local page = UI.group(eventsPage, "Sea3")
 
     UI.section(page, "RACE V4")
     UI.button(page, "Check V4 progress", "Show your Race V4 progress", function()

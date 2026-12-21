@@ -232,8 +232,9 @@ function M.init(Core, UI)
         end
     end))
 
-    local page = UI.page("Teleport")
+    local page = UI.page("Travel")
 
+    UI.section(page, "CURRENT LOCATION")
     UI.button(page, "Notify current position", "Show and log your coordinates", function()
         local hrp = M.hrp()
         if not hrp then UI.notify("No character"); return end
@@ -251,18 +252,15 @@ function M.init(Core, UI)
         Core.info("SetSpawnPoint", "ok=" .. tostring(ok), tostring(res))
     end)
 
-    local groups = {}
     local function goList(sea, section, label, hint, list)
-        local g = groups[sea]; if not g then g = {}; groups[sea] = g end
-        g[#g + 1] = UI.section(page, section)
+        local g = UI.group(page, sea)
+        UI.section(g, section)
         local names = {}
         for _, e in ipairs(list) do names[#names + 1] = e.name end
-        local dd = UI.dropdown(page, label, hint, names, function(_) end)
-        g[#g + 1] = dd.frame
-        local btn = UI.button(page, "Go to " .. label:lower(), "Fly there", function()
+        local dd = UI.dropdown(g, label, hint, names, function(_) end)
+        UI.button(g, "Go to " .. label:lower(), "Fly there", function()
             for _, e in ipairs(list) do if e.name == dd.Get() then M.go(e.pos + Vector3.new(0, 5, 0)); break end end
         end)
-        g[#g + 1] = btn.Parent
     end
 
     goList("Sea1", "ISLANDS", "Island", "Fly to an island", M.islands)
@@ -272,11 +270,17 @@ function M.init(Core, UI)
     goList("Sea3", "ISLANDS", "Island 3", "Fly to an island", M.islands3)
     goList("Sea3", "BOSSES", "Boss 3", "Fly to a boss", M.bosses3)
 
-    UI.onSea(function(sea)
-        for s, g in pairs(groups) do
-            for _, fr in ipairs(g) do fr.Visible = (s == sea) end
-        end
+    local seaGroup = UI.group(page, "Sea1,Sea2")
+    UI.section(seaGroup, "SEA TRAVEL")
+    M._seaToggle = UI.toggle(seaGroup, "Auto Second Sea",
+        "Fly to the Experienced Captain and sail to Sea 2 (requires Lv 700)", false,
+        function(s) M.setAutoSecondSea(s) end)
+    UI.button(seaGroup, "Go to Experienced Captain", "Fly to the Sea 2 ferry NPC", function()
+        M.go(M.secondSea.captain + Vector3.new(0, 4, 0))
     end)
+    M._sea3Toggle = UI.toggle(seaGroup, "Auto Third Sea",
+        "Sail from Sea 2 to Sea 3 via Mr. Captain (requires Lv 1500)", false,
+        function(s) M.setAutoThirdSea(s) end)
 
     UI.section(page, "WAYPOINTS")
     local function addBtn(w) UI.button(page, "Go: " .. w.name, "Saved waypoint", function() M.go(w.pos) end) end
@@ -291,21 +295,6 @@ function M.init(Core, UI)
         addBtn(w); nameBox.Text = ""
         UI.notify("Saved: " .. name)
     end)
-
-    local seaPage = UI.page("Sea")
-    if seaPage then
-        UI.section(seaPage, "SECOND SEA")
-        M._seaToggle = UI.toggle(seaPage, "Auto Second Sea",
-            "Fly to the Experienced Captain and sail to Sea 2 (requires Lv 700)", false,
-            function(s) M.setAutoSecondSea(s) end)
-        UI.button(seaPage, "Go to Experienced Captain", "Fly to the Sea 2 ferry NPC", function()
-            M.go(M.secondSea.captain + Vector3.new(0, 4, 0))
-        end)
-        UI.section(seaPage, "THIRD SEA")
-        M._sea3Toggle = UI.toggle(seaPage, "Auto Third Sea",
-            "Sail from Sea 2 to Sea 3 via Mr. Captain (requires Lv 1500)", false,
-            function(s) M.setAutoThirdSea(s) end)
-    end
 
     Core.register("teleport", M)
     return M

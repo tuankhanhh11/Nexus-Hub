@@ -120,8 +120,9 @@ function M.init(Core, UI)
         end)
     end))
 
-    local page = UI.page("Player")
+    local page = UI.page("Misc")
 
+    UI.section(page, "PLAYER & ESP")
     UI.toggle(page, "Player ESP", "Highlight players and show distance", true, function(s) M.setESP(s) end)
 
     UI.section(page, "MOBILITY")

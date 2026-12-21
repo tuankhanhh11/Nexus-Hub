@@ -381,23 +381,26 @@ end
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
 
-    local fp = UI.page("Fruit")
+    local fp = UI.page("Fruits")
+    UI.section(fp, "WORLD FRUITS")
     UI.toggle(fp, "Fruit ESP", "Highlight fruits on the ground", false, function(s) M.setFruitESP(s) end)
     UI.toggle(fp, "Grab Fruit", "Pick up the nearest ground fruit", false, function(s) M.setCollect(s) end)
     UI.toggle(fp, "Fruit Store", "Auto-store fruits in your bar", false, function(s) M.setStore(s) end)
 
-    UI.section(fp, "DEALER")
+    UI.section(fp, "DEALER & GACHA")
     local names = M.fruitNames()
     if #names == 0 then names = { "(open dealer / retry)" } end
     UI.dropdown(fp, "Fruit", "Fruit to snipe in the store", names, function(sel) M.selectedFruit = sel end)
     UI.toggle(fp, "Fruit snipe", "Buy the selected fruit when on sale", false, function(s) M.setSnipe(s) end)
     UI.toggle(fp, "Auto Random Fruit", "Roll the fruit gacha (Zioles) on cooldown", false, function(s) M.setRandom(s) end)
     UI.button(fp, "Fruit stock", "Open the in-game dealer menu (sea-aware)", function() M.openDealer() end)
-    UI.button(fp, "Awaken all abilities", "Buy every awakening for your held fruit (uses fragments)", function() M.awakenAll() end)
-    UI.button(fp, "Awaken menu", "Open the awakening menu (full awaken needs a raid)", function() M.openAwakening() end)
     local gStat = UI.section(fp, "Gacha: off")
     local gLbl = gStat and gStat:FindFirstChildWhichIsA("TextLabel")
     function M._setStatus(t) if gLbl then gLbl.Text = t end end
+
+    UI.section(fp, "AWAKENING")
+    UI.button(fp, "Awaken all abilities", "Buy every awakening for your held fruit (uses fragments)", function() M.awakenAll() end)
+    UI.button(fp, "Awaken menu", "Open the awakening menu (full awaken needs a raid)", function() M.openAwakening() end)
 
     local mp = UI.page("Farm")
     UI.section(mp, "CHESTS")

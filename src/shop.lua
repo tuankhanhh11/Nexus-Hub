@@ -183,20 +183,19 @@ function M.init(Core, UI)
         M._legendaryToggle = UI.toggle(page, "Auto Buy Legendary Sword", "Poll the random dealer and buy when it appears", false, function(s) M.setAutoLegendary(s) end)
     end
 
-    buildShop(UI.page("Shop"), { swords = M.swords, guns = M.guns, styles = M.styles, haki = M.haki, items = M.items })
+    local shopPage = UI.page("Shop")
+    if shopPage then
+        buildShop(UI.group(shopPage, "Sea1"), { swords = M.swords, guns = M.guns, styles = M.styles, haki = M.haki, items = M.items })
 
-    local shop2 = UI.page("Shop 2")
-    if shop2 then
+        local shop2 = UI.group(shopPage, "Sea2")
         buildShop(shop2, M.sea2)
-        buildLegendary(shop2)
         UI.section(shop2, "SPECIAL SWORDS")
         M._rengokuToggle = UI.toggle(shop2, "Auto Rengoku", "Go to the Ice Castle chest and open it (auto-off when done)", false, function(s) M.setRengoku(s) end)
-    end
 
-    local shop3 = UI.page("Shop 3")
-    if shop3 then
+        local shop3 = UI.group(shopPage, "Sea3")
         buildShop(shop3, M.sea3)
-        buildLegendary(shop3)
+
+        buildLegendary(UI.group(shopPage, "Sea2,Sea3"))
     end
 
     Core.register("shop", M)

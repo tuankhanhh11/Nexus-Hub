@@ -1,9 +1,12 @@
--- UI: Dark/Red "Blox Fruits Script" window, tabs, toggles/sliders/dropdowns, config registry.
--- Tabs/sections carry a sea tag so Sea-2/Sea-3-only features stay hidden in other seas.
+-- UI: Obsidian-Cyan top-nav HUD with card rows, direction-locked sliders,
+-- swipe-safe tap recognition (multi-touch aware), sea-aware groups, and floating toggle.
 local UIS = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local TweenService = game:GetService("TweenService")
 
 local UI = {}
 UI.tabs = {}
+UI._tabOrder = {}
 UI._current = nil
 UI._controls = {}
 UI._searchQ = ""
@@ -12,11 +15,62 @@ UI._seaHooks = {}
 UI._pendingDefaults = {}
 UI._loadedKeys = {}
 UI._activeSlider = nil
+UI._activeTap = nil
+
 local MAX_TOASTS = 4
-local BASE_W, BASE_H = 480, 320
-local SIDE_W, HEAD_H = 132, 40
-local FAB_SIZE = 44
+local BASE_W, BASE_H = 500, 336
+local HEAD_H, NAV_H = 38, 34
+local FAB_SIZE = 42
+local FAB_MARGIN = 4
 local DRAG_THRESHOLD = 6
+local TAP_SLOP = 8
+local SLIDER_SLOP = 6
+
+local TI_FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local TI_SWITCH = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local C = {
+    bg          = Color3.fromRGB(14, 17, 23),
+    bar         = Color3.fromRGB(22, 27, 34),
+    card        = Color3.fromRGB(28, 34, 45),
+    cardPress   = Color3.fromRGB(39, 49, 65),
+    control     = Color3.fromRGB(36, 43, 56),
+    controlHot  = Color3.fromRGB(48, 59, 77),
+    border      = Color3.fromRGB(46, 55, 71),
+    accent      = Color3.fromRGB(56, 189, 248),
+    accentSoft  = Color3.fromRGB(12, 74, 110),
+    text        = Color3.fromRGB(241, 245, 249),
+    dim         = Color3.fromRGB(148, 163, 184),
+    danger      = Color3.fromRGB(244, 63, 94),
+    dangerSoft  = Color3.fromRGB(76, 20, 34),
+}
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+
+local function tw(obj, info, props)
+    local t = TweenService:Create(obj, info or TI_FAST, props)
+    t:Play()
+    return t
+end
+
+local function seaMatches(tag, sea)
+    if not tag then return true end
+    return tag == sea or (tag:find(sea, 1, true) ~= nil)
+end
+
+local function seaLabel(sea)
+    if sea == "Sea3" then return "SEA 3" end
+    if sea == "Sea2" then return "SEA 2" end
+    return "SEA 1"
+end
+
+local function findScroller(inst)
+    local cur = inst and inst.Parent
+    while cur do
+        if cur:IsA("ScrollingFrame") then return cur end
+        cur = cur.Parent
+    end
+    return nil
+end
 
 local function register(page, title, api)
     if page and title and api and api.Get and api.Set then
@@ -42,75 +96,140 @@ function UI.flushDefaults()
     end
 end
 
--- tag can list several seas ("Sea2,Sea3"); no tag = shown in every sea.
-local function seaMatches(tag, sea)
-    if not tag then return true end
-    return tag == sea or (tag:find(sea, 1, true) ~= nil)
-end
-
-local C = {
-    bg     = Color3.fromRGB(34, 34, 37),
-    side   = Color3.fromRGB(42, 42, 46),
-    panel  = Color3.fromRGB(52, 52, 57),
-    line   = Color3.fromRGB(80, 80, 86),
-    accent = Color3.fromRGB(214, 48, 60),
-    text   = Color3.fromRGB(238, 238, 240),
-    dim    = Color3.fromRGB(160, 160, 166),
-}
-local TOGGLE_KEY = Enum.KeyCode.RightShift
-
 local function new(class, props, parent)
     local o = Instance.new(class)
     for k, v in pairs(props) do o[k] = v end
     o.Parent = parent
     return o
 end
-local function corner(o, r) new("UICorner", { CornerRadius = UDim.new(0, r or 6) }, o) end
+local function corner(o, r) new("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o) end
+local function stroke(o, color, thickness, transparency)
+    return new("UIStroke", {
+        Color = color or C.border,
+        Thickness = thickness or 1,
+        Transparency = transparency or 0,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, o)
+end
+
+local function inputMatches(state, i, isEnd)
+    if not state then return false end
+    if state.isMouse then
+        if isEnd then return i.UserInputType == Enum.UserInputType.MouseButton1 end
+        return i.UserInputType == Enum.UserInputType.MouseMovement
+    end
+    return i == state.input
+end
+
+-- Swipe-safe tap binder: cancels tap when finger moves >= TAP_SLOP so scrolling never clicks by mistake.
+local function bindTap(target, onTap, onPress)
+    local conn = target.InputBegan:Connect(function(i)
+        local isMouse = (i.UserInputType == Enum.UserInputType.MouseButton1)
+        local isTouch = (i.UserInputType == Enum.UserInputType.Touch)
+        if not (isMouse or isTouch) then return end
+        if UI._activeTap or UI._activeSlider or UI._draggingHeader or UI._draggingFab then return end
+        UI._activeTap = {
+            input = i,
+            isMouse = isMouse,
+            start = i.Position,
+            moved = false,
+            onTap = onTap,
+            onPress = onPress,
+        }
+        if onPress then onPress(true) end
+    end)
+    if UI._core then UI._core.track(conn) end
+    return conn
+end
+
+local function bindHover(target, onHover)
+    if not UIS.MouseEnabled then return end
+    local c1 = target.MouseEnter:Connect(function() onHover(true) end)
+    local c2 = target.MouseLeave:Connect(function() onHover(false) end)
+    if UI._core then UI._core.track(c1); UI._core.track(c2) end
+end
+
+local function cancelActiveGestures()
+    if UI._activeSlider and UI._activeSlider.scroller then
+        UI._activeSlider.scroller.ScrollingEnabled = true
+    end
+    if UI._activeSlider and UI._activeSlider.onDragState then
+        UI._activeSlider.onDragState(false)
+    end
+    if UI._activeTap and UI._activeTap.onPress then
+        UI._activeTap.onPress(false)
+    end
+    UI._activeSlider, UI._activeTap = nil, nil
+    UI._draggingHeader, UI._draggingFab = nil, nil
+end
 
 function UI.build(Core)
     local host = (gethui and gethui()) or game:GetService("CoreGui")
     local gui = new("ScreenGui", {
-        Name = "BloxFruitsScript", ResetOnSpawn = false, IgnoreGuiInset = true,
+        Name = "NexusHubUI", ResetOnSpawn = false, IgnoreGuiInset = true,
         ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
     }, host)
     UI.gui, UI._core = gui, Core
-    Core.onCleanup(function() gui:Destroy() end)
+    Core.onCleanup(function() cancelActiveGestures(); gui:Destroy() end)
 
+    -- Main HUD window (starts hidden; toggled independently by ToggleFAB or RightShift)
     local root = new("Frame", {
         Name = "Root", Visible = false, Size = UDim2.fromOffset(BASE_W, BASE_H),
         Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = Vector2.new(0.5, 0.5),
         BackgroundColor3 = C.bg, BorderSizePixel = 0,
     }, gui)
-    corner(root, 10)
-    new("UIStroke", { Color = C.line, Thickness = 1, Transparency = 0.35 }, root)
+    corner(root, 14)
+    stroke(root, C.border, 1, 0.15)
     local uiScale = new("UIScale", { Scale = 1 }, root)
     UI.root = root
 
-    -- Floating rounded-square toggle button (tap to show/hide menu, drag to move)
+    -- Independent floating rounded-square toggle button
     local fab = new("Frame", {
         Name = "ToggleFAB", Size = UDim2.fromOffset(FAB_SIZE, FAB_SIZE),
-        Position = UDim2.new(0, 14, 0.28, 0), AnchorPoint = Vector2.new(0, 0),
-        BackgroundColor3 = C.bg, BorderSizePixel = 0, ZIndex = 20,
+        Position = UDim2.new(0, 14, 0, 74), AnchorPoint = Vector2.new(0, 0),
+        BackgroundColor3 = C.bg, BorderSizePixel = 0, ZIndex = 30,
     }, gui)
-    corner(fab, 12)
-    local fabStroke = new("UIStroke", { Color = C.accent, Thickness = 1.5, Transparency = 0.1 }, fab)
+    corner(fab, 13)
+    local fabStroke = stroke(fab, C.border, 1.5, 0.05)
     local fabLabel = new("TextLabel", {
-        Text = "NH", Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = C.text,
-        BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 21,
+        Text = "NH", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.dim,
+        BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 31,
     }, fab)
+    local fabDot = new("Frame", {
+        Size = UDim2.fromOffset(7, 7), Position = UDim2.new(1, -10, 0, 4),
+        BackgroundColor3 = C.dim, BorderSizePixel = 0, ZIndex = 32,
+    }, fab)
+    corner(fabDot, 4)
     local fabScale = new("UIScale", { Scale = 1 }, fab)
     UI.fab = fab
 
+    local fabUserPlaced = false
     local function viewport()
         local cam = workspace.CurrentCamera
         return cam and cam.ViewportSize or Vector2.new(1280, 720)
     end
+    local function getInsetY()
+        local ok, top = pcall(function() return GuiService:GetGuiInset() end)
+        return (ok and top and top.Y) or 36
+    end
+    local function fabDims()
+        local abs = fab.AbsoluteSize
+        if abs.X > 1 and abs.Y > 1 then return abs.X, abs.Y end
+        local sz = FAB_SIZE * fabScale.Scale
+        return sz, sz
+    end
     local function clampFabPos(x, y)
         local vp = viewport()
-        local s = fabScale.Scale
-        local sz = FAB_SIZE * s
-        return math.clamp(x, 4, math.max(4, vp.X - sz - 4)),
-               math.clamp(y, 4, math.max(4, vp.Y - sz - 4))
+        local w, h = fabDims()
+        return math.clamp(x, FAB_MARGIN, math.max(FAB_MARGIN, vp.X - w - FAB_MARGIN)),
+               math.clamp(y, FAB_MARGIN, math.max(FAB_MARGIN, vp.Y - h - FAB_MARGIN))
+    end
+    local function placeDefaultFab()
+        local vp = viewport()
+        local insetY = getInsetY()
+        local targetY = math.max(insetY + 14, math.floor(vp.Y * 0.16))
+        local cx, cy = clampFabPos(14, targetY)
+        fab.Position = UDim2.fromOffset(cx, cy)
     end
     local function clampRootPos(pos)
         local vp = viewport()
@@ -124,17 +243,19 @@ function UI.build(Core)
     end
     local function applyScale()
         local vp = viewport()
-        local s = math.clamp(math.min((vp.X * 0.9) / BASE_W, (vp.Y * 0.86) / BASE_H), 0.72, 1)
+        local s = math.clamp(math.min((vp.X * 0.92) / BASE_W, (vp.Y * 0.88) / BASE_H), 0.72, 1)
         uiScale.Scale = s
-        fabScale.Scale = math.clamp(s + 0.08, 0.85, 1)
+        fabScale.Scale = math.clamp(s + 0.08, 0.88, 1)
         if root.Visible then root.Position = clampRootPos(root.Position) end
-        local fx = fab.AbsolutePosition.X
-        local fy = fab.AbsolutePosition.Y
-        if vp.X > 0 and vp.Y > 0 and (fx > 0 or fy > 0) then
+        if fabUserPlaced then
+            local fx, fy = fab.AbsolutePosition.X, fab.AbsolutePosition.Y
             local cx, cy = clampFabPos(fx, fy)
             fab.Position = UDim2.fromOffset(cx, cy)
+        else
+            placeDefaultFab()
         end
     end
+
     local camConn
     local function bindCamera()
         if camConn then pcall(function() camConn:Disconnect() end); camConn = nil end
@@ -149,61 +270,114 @@ function UI.build(Core)
     Core.onCleanup(function() if camConn then pcall(function() camConn:Disconnect() end); camConn = nil end end)
 
     local function setMenuVisible(on)
+        if not on then cancelActiveGestures() end
         root.Visible = on
-        fabStroke.Color = on and C.accent or C.line
-        fabLabel.TextColor3 = on and C.text or C.dim
-        fab.BackgroundTransparency = on and 0 or 0.15
+        tw(fabStroke, TI_FAST, { Color = on and C.accent or C.border })
+        tw(fabLabel, TI_FAST, { TextColor3 = on and C.text or C.dim })
+        tw(fabDot, TI_FAST, { BackgroundColor3 = on and C.accent or C.dim })
+        tw(fab, TI_FAST, { BackgroundTransparency = on and 0 or 0.12 })
         if on then root.Position = clampRootPos(root.Position) end
     end
     UI.setVisible = setMenuVisible
     setMenuVisible(false)
 
-    local header = new("Frame", { Name = "Header", Size = UDim2.new(1, 0, 0, HEAD_H), BackgroundTransparency = 1 }, root)
-    new("Frame", { BackgroundColor3 = C.line, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1) }, header)
-    new("TextLabel", {
-        Text = "Nexus Hub", Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = C.accent,
-        TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
-        Size = UDim2.new(1, -88, 1, 0), Position = UDim2.fromOffset(12, 0),
+    -- Header bar: brand + live Sea badge + inline search + window buttons
+    local header = new("Frame", {
+        Name = "Header", Size = UDim2.new(1, 0, 0, HEAD_H),
+        BackgroundColor3 = C.bar, BorderSizePixel = 0,
+    }, root)
+    corner(header, 14)
+    new("Frame", {
+        Size = UDim2.new(1, 0, 0, 14), Position = UDim2.new(0, 0, 1, -14),
+        BackgroundColor3 = C.bar, BorderSizePixel = 0,
+    }, header)
+    new("Frame", {
+        Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1),
+        BackgroundColor3 = C.border, BorderSizePixel = 0, BackgroundTransparency = 0.3,
     }, header)
 
-    local function headBtn(txt, color, xOff)
+    local brandMark = new("Frame", {
+        Size = UDim2.fromOffset(8, 8), Position = UDim2.new(0, 14, 0.5, -4),
+        BackgroundColor3 = C.accent, BorderSizePixel = 0, Rotation = 45,
+    }, header)
+    corner(brandMark, 2)
+    new("TextLabel", {
+        Text = "Nexus Hub", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
+        Size = UDim2.fromOffset(82, HEAD_H), Position = UDim2.fromOffset(29, 0),
+    }, header)
+
+    local seaPill = new("Frame", {
+        Size = UDim2.fromOffset(48, 18), Position = UDim2.new(0, 110, 0.5, -9),
+        BackgroundColor3 = C.accentSoft, BorderSizePixel = 0,
+    }, header)
+    corner(seaPill, 6)
+    local seaLbl = new("TextLabel", {
+        Text = seaLabel(UI._currentSea), Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = C.accent,
+        BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
+    }, seaPill)
+    UI._seaBadge = seaLbl
+
+    local searchWrap = new("Frame", {
+        BackgroundColor3 = C.card, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(118, 22), Position = UDim2.new(1, -184, 0.5, -11),
+    }, header)
+    corner(searchWrap, 7)
+    local searchStroke = stroke(searchWrap, C.border, 1, 0.35)
+    local search = new("TextBox", {
+        PlaceholderText = "Find tab...", Text = "", ClearTextOnFocus = false,
+        Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.text, PlaceholderColor3 = C.dim,
+        BackgroundTransparency = 1, TextXAlignment = Enum.TextXAlignment.Left,
+        Size = UDim2.new(1, -14, 1, 0), Position = UDim2.fromOffset(7, 0),
+    }, searchWrap)
+    Core.track(search.Focused:Connect(function() tw(searchStroke, TI_FAST, { Color = C.accent, Transparency = 0.1 }) end))
+    Core.track(search.FocusLost:Connect(function() tw(searchStroke, TI_FAST, { Color = C.border, Transparency = 0.35 }) end))
+
+    local function headBtn(txt, color, pressBg, xOff, onTap)
         local b = new("TextButton", {
             Text = txt, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = color,
-            AutoButtonColor = true, BackgroundColor3 = C.panel, BorderSizePixel = 0,
+            AutoButtonColor = false, BackgroundColor3 = C.card, BorderSizePixel = 0,
             Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, xOff, 0.5, -12),
         }, header)
-        corner(b, 6)
+        corner(b, 7)
+        bindTap(b, onTap, function(down)
+            tw(b, TI_FAST, { BackgroundColor3 = down and pressBg or C.card })
+        end)
+        bindHover(b, function(hov)
+            tw(b, TI_FAST, { BackgroundColor3 = hov and C.controlHot or C.card })
+        end)
         return b
     end
-    local minBtn = headBtn("–", C.text, -60)
-    local closeBtn = headBtn("×", C.accent, -30)
+    headBtn("–", C.dim, C.controlHot, -58, function() setMenuVisible(false) end)
+    headBtn("×", C.danger, C.dangerSoft, -30, function() Core.unload() end)
 
-    local side = new("Frame", {
-        Name = "Side", Size = UDim2.new(0, SIDE_W, 1, -HEAD_H), Position = UDim2.fromOffset(0, HEAD_H),
-        BackgroundColor3 = C.side, BorderSizePixel = 0,
+    -- Horizontal scrollable category pill rail
+    local navWrap = new("Frame", {
+        Name = "Nav", Size = UDim2.new(1, 0, 0, NAV_H), Position = UDim2.fromOffset(0, HEAD_H),
+        BackgroundColor3 = C.bar, BorderSizePixel = 0,
     }, root)
-    local searchWrap = new("Frame", {
-        BackgroundColor3 = C.panel, BorderSizePixel = 0,
-        Size = UDim2.new(1, -12, 0, 26), Position = UDim2.fromOffset(6, 6),
-    }, side)
-    corner(searchWrap, 6)
-    local search = new("TextBox", {
-        PlaceholderText = "Search...", Text = "", ClearTextOnFocus = false,
-        Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = C.text, PlaceholderColor3 = C.dim,
-        BackgroundTransparency = 1, TextXAlignment = Enum.TextXAlignment.Left,
-        Size = UDim2.new(1, -12, 1, 0), Position = UDim2.fromOffset(6, 0),
-    }, searchWrap)
+    new("Frame", {
+        Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1),
+        BackgroundColor3 = C.border, BorderSizePixel = 0, BackgroundTransparency = 0.25,
+    }, navWrap)
     local tabList = new("ScrollingFrame", {
-        BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 2,
-        Size = UDim2.new(1, 0, 1, -38), Position = UDim2.fromOffset(0, 38),
-        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
-    }, side)
-    new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, tabList)
-    new("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 6) }, tabList)
+        BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0,
+        ScrollingDirection = Enum.ScrollingDirection.X,
+        Size = UDim2.new(1, 0, 1, 0),
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.X,
+    }, navWrap)
+    new("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal,
+        VerticalAlignment = Enum.VerticalAlignment.Center,
+        Padding = UDim.new(0, 5),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, tabList)
+    new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, tabList)
     UI._tabList = tabList
 
+    -- Full-width page container
     local content = new("Frame", {
-        Name = "Content", Size = UDim2.new(1, -SIDE_W, 1, -HEAD_H), Position = UDim2.fromOffset(SIDE_W, HEAD_H),
+        Name = "Content", Size = UDim2.new(1, 0, 1, -(HEAD_H + NAV_H)), Position = UDim2.fromOffset(0, HEAD_H + NAV_H),
         BackgroundTransparency = 1, ClipsDescendants = true,
     }, root)
     UI._pages = content
@@ -213,50 +387,116 @@ function UI.build(Core)
         UI.refreshTabs()
     end))
 
-    local dragging, ds, sp
-    local fabDragging, fabMoved, fds, fsp = false, false, nil, nil
+    -- Single shared multi-touch-aware gesture dispatcher for header drag, FAB tap/drag, taps, and sliders
     Core.track(header.InputBegan:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-            dragging, ds, sp = true, i.Position, root.Position
-        end
+        local isMouse = (i.UserInputType == Enum.UserInputType.MouseButton1)
+        local isTouch = (i.UserInputType == Enum.UserInputType.Touch)
+        if not (isMouse or isTouch) then return end
+        if UI._draggingHeader or UI._activeTap or UI._activeSlider then return end
+        UI._draggingHeader = { input = i, isMouse = isMouse, start = i.Position, origin = root.Position }
     end))
     Core.track(fab.InputBegan:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-            fabDragging, fabMoved, fds, fsp = true, false, i.Position, fab.AbsolutePosition
-        end
+        local isMouse = (i.UserInputType == Enum.UserInputType.MouseButton1)
+        local isTouch = (i.UserInputType == Enum.UserInputType.Touch)
+        if not (isMouse or isTouch) then return end
+        if UI._draggingFab or UI._activeSlider then return end
+        UI._draggingFab = { input = i, isMouse = isMouse, moved = false, start = i.Position, origin = fab.AbsolutePosition }
+        tw(fab, TI_FAST, { BackgroundColor3 = C.card })
     end))
     Core.track(UIS.InputChanged:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch then
-            if dragging then
-                local d = i.Position - ds
-                root.Position = clampRootPos(UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y))
-            elseif fabDragging then
-                local dx, dy = i.Position.X - fds.X, i.Position.Y - fds.Y
-                if not fabMoved and (dx * dx + dy * dy) >= (DRAG_THRESHOLD * DRAG_THRESHOLD) then
-                    fabMoved = true
-                end
-                if fabMoved then
-                    local nx, ny = clampFabPos(fsp.X + dx, fsp.Y + dy)
-                    fab.Position = UDim2.fromOffset(nx, ny)
-                end
+        local isMove = (i.UserInputType == Enum.UserInputType.MouseMovement)
+        local isTouch = (i.UserInputType == Enum.UserInputType.Touch)
+        if not (isMove or isTouch) then return end
+
+        local hd = UI._draggingHeader
+        if hd and inputMatches(hd, i, false) then
+            local d = i.Position - hd.start
+            root.Position = clampRootPos(UDim2.new(hd.origin.X.Scale, hd.origin.X.Offset + d.X, hd.origin.Y.Scale, hd.origin.Y.Offset + d.Y))
+        end
+
+        local fd = UI._draggingFab
+        if fd and inputMatches(fd, i, false) then
+            local dx, dy = i.Position.X - fd.start.X, i.Position.Y - fd.start.Y
+            if not fd.moved and (dx * dx + dy * dy) >= (DRAG_THRESHOLD * DRAG_THRESHOLD) then
+                fd.moved = true
+                fabUserPlaced = true
             end
-            if UI._activeSlider then UI._activeSlider(i.Position.X) end
+            if fd.moved then
+                local nx, ny = clampFabPos(fd.origin.X + dx, fd.origin.Y + dy)
+                fab.Position = UDim2.fromOffset(nx, ny)
+            end
+        end
+
+        local tap = UI._activeTap
+        if tap and not tap.moved and inputMatches(tap, i, false) then
+            local dx, dy = i.Position.X - tap.start.X, i.Position.Y - tap.start.Y
+            if (dx * dx + dy * dy) >= (TAP_SLOP * TAP_SLOP) then
+                tap.moved = true
+                if tap.onPress then tap.onPress(false) end
+            end
+        end
+
+        local sl = UI._activeSlider
+        if sl and inputMatches(sl, i, false) then
+            if not sl.locked then
+                local dx = math.abs(i.Position.X - sl.sx)
+                local dy = math.abs(i.Position.Y - sl.sy)
+                if dx >= SLIDER_SLOP or dy >= SLIDER_SLOP then
+                    if dx >= dy * 1.15 then
+                        sl.locked = true
+                        if sl.scroller then sl.scroller.ScrollingEnabled = false end
+                        if sl.onDragState then sl.onDragState(true) end
+                        sl.setFromX(i.Position.X)
+                    else
+                        -- Vertical gesture = user is scrolling the page; cancel slider without mutating value
+                        UI._activeSlider = nil
+                        return
+                    end
+                end
+            else
+                sl.setFromX(i.Position.X)
+            end
         end
     end))
     Core.track(UIS.InputEnded:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-            if fabDragging then
-                local wasTap = not fabMoved
-                fabDragging, fabMoved = false, false
-                if wasTap then setMenuVisible(not root.Visible) end
-            end
-            dragging = false
+        local isMouseUp = (i.UserInputType == Enum.UserInputType.MouseButton1)
+        local isTouchEnd = (i.UserInputType == Enum.UserInputType.Touch)
+        if not (isMouseUp or isTouchEnd) then return end
+
+        local fd = UI._draggingFab
+        if fd and inputMatches(fd, i, true) then
+            local wasTap = not fd.moved
+            UI._draggingFab = nil
+            tw(fab, TI_FAST, { BackgroundColor3 = C.bg })
+            if wasTap then setMenuVisible(not root.Visible) end
+        end
+
+        local hd = UI._draggingHeader
+        if hd and inputMatches(hd, i, true) then
+            UI._draggingHeader = nil
+        end
+
+        local tap = UI._activeTap
+        if tap and inputMatches(tap, i, true) then
+            UI._activeTap = nil
+            if tap.onPress then tap.onPress(false) end
+            if not tap.moved and tap.onTap then tap.onTap() end
+        end
+
+        local sl = UI._activeSlider
+        if sl and inputMatches(sl, i, true) then
             UI._activeSlider = nil
+            if sl.scroller then sl.scroller.ScrollingEnabled = true end
+            if sl.onDragState then sl.onDragState(false) end
+            if not sl.locked and not sl.isMouse then
+                local dx, dy = i.Position.X - sl.sx, i.Position.Y - sl.sy
+                if (dx * dx + dy * dy) < (TAP_SLOP * TAP_SLOP) then
+                    sl.setFromX(i.Position.X)
+                end
+            end
         end
     end))
 
-    Core.track(minBtn.MouseButton1Click:Connect(function() setMenuVisible(false) end))
-    Core.track(closeBtn.MouseButton1Click:Connect(function() Core.unload() end))
     Core.track(UIS.InputBegan:Connect(function(i, gpe)
         if not gpe and i.KeyCode == TOGGLE_KEY then setMenuVisible(not root.Visible) end
     end))
@@ -266,47 +506,70 @@ function UI.build(Core)
 end
 
 function UI.addTab(name, desc, sea)
+    local order = #UI._tabOrder + 1
+    UI._tabOrder[order] = name
+
     local btn = new("TextButton", {
-        Name = name, Text = "", AutoButtonColor = false, BackgroundColor3 = C.side,
-        BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 36),
+        Name = name, Text = name, AutoButtonColor = false, LayoutOrder = order,
+        Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.dim,
+        BackgroundColor3 = C.card, BackgroundTransparency = 0.65, BorderSizePixel = 0,
+        AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 24),
         Visible = seaMatches(sea, UI._currentSea),
     }, UI._tabList)
-    corner(btn, 6)
-    new("TextLabel", {
-        Name = "Name", Text = name, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.text,
-        TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd,
-        Size = UDim2.new(1, -12, 0, 15), Position = UDim2.fromOffset(8, 4),
-    }, btn)
-    new("TextLabel", {
-        Name = "Desc", Text = desc or "", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.dim,
-        TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd,
-        Size = UDim2.new(1, -12, 0, 12), Position = UDim2.fromOffset(8, 19),
-    }, btn)
+    corner(btn, 8)
+    new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, btn)
+    local bStroke = stroke(btn, C.accent, 1, 1)
 
     local page = new("ScrollingFrame", {
         Name = name, Visible = false, BackgroundTransparency = 1, BorderSizePixel = 0,
         Size = UDim2.new(1, 0, 1, 0), CanvasSize = UDim2.new(),
         AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 3,
+        ScrollBarImageColor3 = C.border,
     }, UI._pages)
-    new("UIListLayout", { Padding = UDim.new(0, 0), SortOrder = Enum.SortOrder.LayoutOrder }, page)
-    new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, page)
+    new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+    new("UIPadding", {
+        PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 10),
+        PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
+    }, page)
 
-    if UI._core then UI._core.track(btn.MouseButton1Click:Connect(function() UI.select(name) end))
-    else btn.MouseButton1Click:Connect(function() UI.select(name) end) end
-    UI.tabs[name] = { button = btn, page = page, sea = sea }
+    bindTap(btn, function() UI.select(name) end, function(down)
+        if UI._current ~= name then
+            tw(btn, TI_FAST, { BackgroundTransparency = down and 0.15 or 0.65 })
+        end
+    end)
+    UI.tabs[name] = { button = btn, stroke = bStroke, page = page, sea = sea, desc = desc }
     if not UI._current then UI.select(name) end
     return page
 end
 
 function UI.page(name) local t = UI.tabs[name]; return t and t.page end
 
+-- Sea-aware container: controls placed inside show only when the detected sea matches `seaTag`.
+function UI.group(page, seaTag)
+    local g = new("Frame", {
+        Name = page.Name .. ":" .. tostring(seaTag),
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        Visible = seaMatches(seaTag, UI._currentSea),
+    }, page)
+    new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, g)
+    UI.onSea(function(sea) g.Visible = seaMatches(seaTag, sea) end)
+    return g
+end
+
 function UI.refreshTabs()
     local firstVisible
-    for name, t in pairs(UI.tabs) do
-        local seaOk = seaMatches(t.sea, UI._currentSea)
-        local sOk = UI._searchQ == "" or (name:lower():find(UI._searchQ, 1, true) ~= nil)
-        t.button.Visible = seaOk and sOk
-        if seaOk and sOk then firstVisible = firstVisible or name end
+    for _, name in ipairs(UI._tabOrder) do
+        local t = UI.tabs[name]
+        if t then
+            local seaOk = seaMatches(t.sea, UI._currentSea)
+            local q = UI._searchQ
+            local sOk = q == "" or (name:lower():find(q, 1, true) ~= nil)
+                or (t.desc and t.desc:lower():find(q, 1, true) ~= nil)
+            t.button.Visible = seaOk and sOk
+            if seaOk and sOk and not firstVisible then firstVisible = name end
+        end
     end
     local cur = UI.tabs[UI._current]
     if firstVisible and (not cur or not cur.button.Visible) then UI.select(firstVisible) end
@@ -320,88 +583,141 @@ end
 function UI.setSea(sea)
     if sea and sea ~= UI._currentSea then
         UI._currentSea = sea
+        if UI._seaBadge then UI._seaBadge.Text = seaLabel(sea) end
         UI.refreshTabs()
         for _, fn in ipairs(UI._seaHooks) do pcall(fn, sea) end
     end
 end
 
 function UI.select(name)
+    cancelActiveGestures()
     for n, t in pairs(UI.tabs) do
         local on = (n == name)
         t.page.Visible = on
-        t.button.BackgroundColor3 = on and C.panel or C.side
-        t.button:FindFirstChild("Name").TextColor3 = on and C.accent or C.text
+        tw(t.button, TI_FAST, {
+            BackgroundColor3 = on and C.accentSoft or C.card,
+            BackgroundTransparency = on and 0 or 0.65,
+            TextColor3 = on and C.text or C.dim,
+        })
+        tw(t.stroke, TI_FAST, { Transparency = on and 0.15 or 1 })
     end
     UI._current = name
 end
 
-local function rowBase(page, h, title, desc, rightPad)
+local function cardBase(page, h, title, desc, rightPad)
     local pad = rightPad or 120
-    local f = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, h or 40) }, page)
+    local f = new("Frame", {
+        BackgroundColor3 = C.card, BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, h or 38),
+    }, page)
+    corner(f, 8)
+    local fStroke = stroke(f, C.border, 1, 0.45)
     new("TextLabel", {
-        Name = "Title", Text = title or "", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.text,
+        Name = "Title", Text = title or "", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd,
-        Size = UDim2.new(1, -pad, 0, 15), Position = UDim2.fromOffset(2, desc and 6 or 12),
+        Size = UDim2.new(1, -pad, 0, 14), Position = UDim2.fromOffset(10, desc and 6 or math.floor(((h or 38) - 14) * 0.5)),
     }, f)
     if desc then
         new("TextLabel", {
-            Name = "Desc", Text = desc, Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.dim,
+            Name = "Desc", Text = desc, Font = Enum.Font.Gotham, TextSize = 9, TextColor3 = C.dim,
             TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd,
-            Size = UDim2.new(1, -pad, 0, 13), Position = UDim2.fromOffset(2, 21),
+            Size = UDim2.new(1, -pad, 0, 12), Position = UDim2.fromOffset(10, 20),
         }, f)
     end
-    new("Frame", { BackgroundColor3 = C.line, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1) }, f)
-    return f
+    return f, fStroke
 end
 
 function UI.section(page, title)
-    local f = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 22) }, page)
+    local f = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 20) }, page)
+    local bar = new("Frame", {
+        BackgroundColor3 = C.accent, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(3, 10), Position = UDim2.new(0, 2, 1, -12),
+    }, f)
+    corner(bar, 2)
     new("TextLabel", {
         Text = title, Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.dim,
         TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Bottom,
-        BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, -3),
+        BackgroundTransparency = 1, Size = UDim2.new(1, -12, 1, -2), Position = UDim2.fromOffset(10, 0),
     }, f)
     return f
 end
 
 function UI.button(page, title, desc, cb)
-    local f = rowBase(page, 40, title, desc, 28)
-    new("TextLabel", {
-        Text = "›", Font = Enum.Font.GothamBold, TextSize = 18, TextColor3 = C.dim,
-        BackgroundTransparency = 1, Size = UDim2.fromOffset(20, 40), Position = UDim2.new(1, -22, 0, 0),
+    local f, fStroke = cardBase(page, 38, title, desc, 34)
+    local chev = new("TextLabel", {
+        Text = "›", Font = Enum.Font.GothamBold, TextSize = 17, TextColor3 = C.accent,
+        BackgroundTransparency = 1, Size = UDim2.fromOffset(20, 38), Position = UDim2.new(1, -24, 0, 0),
     }, f)
-    local hit = new("TextButton", { Text = "", BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0), ZIndex = 3 }, f)
-    local conn = hit.MouseButton1Click:Connect(function() if cb then cb() end end)
-    if UI._core then UI._core.track(conn) end
+    local hit = new("TextButton", {
+        Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 1, 0), ZIndex = 3,
+    }, f)
+    bindTap(hit, function()
+        if cb then cb() end
+    end, function(down)
+        tw(f, TI_FAST, { BackgroundColor3 = down and C.cardPress or C.card })
+        tw(fStroke, TI_FAST, { Color = down and C.accent or C.border, Transparency = down and 0.15 or 0.45 })
+        tw(chev, TI_FAST, { Position = down and UDim2.new(1, -21, 0, 0) or UDim2.new(1, -24, 0, 0) })
+    end)
+    bindHover(hit, function(hov)
+        tw(f, TI_FAST, { BackgroundColor3 = hov and C.cardPress or C.card })
+    end)
     return hit
 end
 
 function UI.toggle(page, title, desc, default, cb)
-    local f = rowBase(page, 40, title, desc, 50)
-    local knob = new("TextButton", {
-        Text = "", AutoButtonColor = false, BackgroundColor3 = C.panel, BorderSizePixel = 0,
-        Size = UDim2.fromOffset(36, 20), Position = UDim2.new(1, -40, 0.5, -10),
+    local f, fStroke = cardBase(page, 40, title, desc, 60)
+    local knob = new("Frame", {
+        BackgroundColor3 = C.control, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(38, 20), Position = UDim2.new(1, -48, 0.5, -10),
     }, f)
     corner(knob, 10)
-    local dot = new("Frame", { BackgroundColor3 = C.dim, BorderSizePixel = 0, Size = UDim2.fromOffset(14, 14), Position = UDim2.fromOffset(3, 3) }, knob)
+    local kStroke = stroke(knob, C.border, 1, 0.4)
+    local dot = new("Frame", {
+        BackgroundColor3 = C.dim, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(14, 14), Position = UDim2.fromOffset(3, 3),
+    }, knob)
     corner(dot, 7)
+
+    local hit = new("TextButton", {
+        Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 1, 0), ZIndex = 3,
+    }, f)
+
     local state = default and true or false
     local api = {}
-    local function paint()
-        dot.Position = state and UDim2.new(1, -17, 0, 3) or UDim2.fromOffset(3, 3)
-        dot.BackgroundColor3 = state and Color3.new(1, 1, 1) or C.dim
-        knob.BackgroundColor3 = state and C.accent or C.panel
+    local function paint(instant)
+        local dPos = state and UDim2.new(1, -17, 0, 3) or UDim2.fromOffset(3, 3)
+        local dCol = state and Color3.new(1, 1, 1) or C.dim
+        local kCol = state and C.accent or C.control
+        local ksCol = state and C.accent or C.border
+        if instant then
+            dot.Position = dPos
+            dot.BackgroundColor3 = dCol
+            knob.BackgroundColor3 = kCol
+            kStroke.Color = ksCol
+            kStroke.Transparency = state and 0.1 or 0.4
+        else
+            tw(dot, TI_SWITCH, { Position = dPos, BackgroundColor3 = dCol })
+            tw(knob, TI_SWITCH, { BackgroundColor3 = kCol })
+            tw(kStroke, TI_SWITCH, { Color = ksCol, Transparency = state and 0.1 or 0.4 })
+        end
     end
     function api.Set(v)
         state = v and true or false
-        paint()
+        paint(false)
         if cb then cb(state) end
     end
     function api.Get() return state end
-    local conn = knob.MouseButton1Click:Connect(function() api.Set(not state) end)
-    if UI._core then UI._core.track(conn) end
+    bindTap(hit, function() api.Set(not state) end, function(down)
+        tw(f, TI_FAST, { BackgroundColor3 = down and C.cardPress or C.card })
+        tw(fStroke, TI_FAST, { Color = down and C.accent or C.border, Transparency = down and 0.25 or 0.45 })
+    end)
+    bindHover(hit, function(hov)
+        tw(f, TI_FAST, { BackgroundColor3 = hov and C.cardPress or C.card })
+    end)
     if state then
-        paint()
+        paint(true)
         if cb then
             UI._pendingDefaults[#UI._pendingDefaults + 1] = { key = page.Name .. "/" .. title, api = api, cb = cb }
         end
@@ -410,44 +726,144 @@ function UI.toggle(page, title, desc, default, cb)
     return api
 end
 
-function UI.slider(page, title, desc, min, max, default, cb)
-    local f = rowBase(page, 50, title, desc, 56)
-    local val = new("TextLabel", {
-        Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.accent,
-        TextXAlignment = Enum.TextXAlignment.Right, BackgroundTransparency = 1,
-        Size = UDim2.fromOffset(48, 15), Position = UDim2.new(1, -50, 0, 6),
+-- Compact horizontal multi-toggle pill row (great for skill keys Z/X/C/V/F).
+function UI.chipRow(page, title, desc, items)
+    local f = new("Frame", {
+        BackgroundColor3 = C.card, BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 56),
+    }, page)
+    corner(f, 8)
+    stroke(f, C.border, 1, 0.45)
+    new("TextLabel", {
+        Name = "Title", Text = title or "", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
+        Size = UDim2.new(1, -20, 0, 14), Position = UDim2.fromOffset(10, 5),
     }, f)
-    -- Taller invisible touch zone for comfortable dragging on mobile
+    local row = new("Frame", {
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, -20, 0, 26), Position = UDim2.fromOffset(10, 24),
+    }, f)
+    local gap = 5
+    local count = #items
+    local apis = {}
+    for idx, item in ipairs(items) do
+        local chip = new("TextButton", {
+            Text = item.label, AutoButtonColor = false,
+            Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.dim,
+            BackgroundColor3 = C.control, BorderSizePixel = 0,
+            Size = UDim2.new(1 / count, -gap * (count - 1) / count, 1, 0),
+            Position = UDim2.new((idx - 1) / count, (idx - 1) * (gap / count), 0, 0),
+        }, row)
+        corner(chip, 7)
+        local cStroke = stroke(chip, C.border, 1, 0.35)
+        local state = item.default and true or false
+        local api = {}
+        local function paint(instant)
+            local bg = state and C.accentSoft or C.control
+            local tc = state and C.accent or C.dim
+            local sc = state and C.accent or C.border
+            local st = state and 0.1 or 0.35
+            if instant then
+                chip.BackgroundColor3 = bg; chip.TextColor3 = tc
+                cStroke.Color = sc; cStroke.Transparency = st
+            else
+                tw(chip, TI_SWITCH, { BackgroundColor3 = bg, TextColor3 = tc })
+                tw(cStroke, TI_SWITCH, { Color = sc, Transparency = st })
+            end
+        end
+        function api.Set(v)
+            state = v and true or false
+            paint(false)
+            if item.cb then item.cb(state) end
+        end
+        function api.Get() return state end
+        bindTap(chip, function() api.Set(not state) end, function(down)
+            tw(chip, TI_FAST, { BackgroundColor3 = down and C.controlHot or (state and C.accentSoft or C.control) })
+        end)
+        paint(true)
+        if state and item.cb then
+            UI._pendingDefaults[#UI._pendingDefaults + 1] = { key = page.Name .. "/" .. item.key, api = api, cb = item.cb }
+        end
+        register(page, item.key, api)
+        apis[idx] = api
+    end
+    return apis
+end
+
+function UI.slider(page, title, desc, min, max, default, cb)
+    local f, fStroke = cardBase(page, 50, title, desc, 66)
+    local valPill = new("Frame", {
+        BackgroundColor3 = C.accentSoft, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(44, 18), Position = UDim2.new(1, -54, 0, 7),
+    }, f)
+    corner(valPill, 5)
+    local val = new("TextLabel", {
+        Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.accent,
+        BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
+    }, valPill)
+
     local hit = new("Frame", {
         BackgroundTransparency = 1,
-        Size = UDim2.new(1, -4, 0, 20), Position = UDim2.new(0, 2, 1, -20),
+        Size = UDim2.new(1, -20, 0, 22), Position = UDim2.new(0, 10, 1, -22),
     }, f)
     local track = new("Frame", {
-        BackgroundColor3 = C.panel, BorderSizePixel = 0,
+        BackgroundColor3 = C.control, BorderSizePixel = 0,
         Size = UDim2.new(1, 0, 0, 6), Position = UDim2.new(0, 0, 0.5, -3),
     }, hit)
     corner(track, 3)
     local fill = new("Frame", { BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(0, 0, 1, 0) }, track)
     corner(fill, 3)
+    local thumb = new("Frame", {
+        BackgroundColor3 = C.text, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
+        Size = UDim2.fromOffset(12, 12), Position = UDim2.new(0, 0, 0.5, 0),
+    }, track)
+    corner(thumb, 6)
+    local thStroke = stroke(thumb, C.accent, 1.5, 0.55)
+
     local value = math.clamp(default or min, min, max)
     local api = {}
     function api.Set(v)
         value = math.clamp(math.floor(v + 0.5), min, max)
         local a = (max > min) and (value - min) / (max - min) or 0
         fill.Size = UDim2.new(a, 0, 1, 0)
+        thumb.Position = UDim2.new(a, 0, 0.5, 0)
         val.Text = tostring(value)
         if cb then cb(value) end
     end
     function api.Get() return value end
+
     local function setFromX(x)
         local w = track.AbsoluteSize.X
         if w <= 0 then return end
         local a = math.clamp((x - track.AbsolutePosition.X) / w, 0, 1)
         api.Set(min + a * (max - min))
     end
+    local function onDragState(active)
+        tw(thumb, TI_FAST, { Size = active and UDim2.fromOffset(15, 15) or UDim2.fromOffset(12, 12) })
+        tw(thStroke, TI_FAST, { Transparency = active and 0 or 0.55 })
+        tw(fStroke, TI_FAST, { Color = active and C.accent or C.border, Transparency = active and 0.2 or 0.45 })
+    end
+
+    local scroller
     local conn = hit.InputBegan:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-            UI._activeSlider = setFromX
+        local isMouse = (i.UserInputType == Enum.UserInputType.MouseButton1)
+        local isTouch = (i.UserInputType == Enum.UserInputType.Touch)
+        if not (isMouse or isTouch) then return end
+        if UI._activeSlider or UI._draggingHeader or UI._draggingFab then return end
+        if not scroller then scroller = findScroller(hit) end
+        UI._activeSlider = {
+            input = i,
+            isMouse = isMouse,
+            sx = i.Position.X,
+            sy = i.Position.Y,
+            locked = isMouse,
+            scroller = scroller,
+            setFromX = setFromX,
+            onDragState = onDragState,
+        }
+        if isMouse then
+            if scroller then scroller.ScrollingEnabled = false end
+            onDragState(true)
             setFromX(i.Position.X)
         end
     end)
@@ -458,89 +874,142 @@ function UI.slider(page, title, desc, min, max, default, cb)
 end
 
 function UI.dropdown(page, title, desc, options, cb)
-    local ROW, ITEM = 40, 26
+    local ROW, ITEM = 40, 27
     local listH = math.min(#options, 5) * ITEM
-    local f = rowBase(page, ROW, title, desc, 134)
+    local f, fStroke = cardBase(page, ROW, title, desc, 154)
     f.ClipsDescendants = false
+    local pill = new("Frame", {
+        BackgroundColor3 = C.control, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(138, 25), Position = UDim2.new(1, -148, 0, 7),
+    }, f)
+    corner(pill, 6)
+    local pStroke = stroke(pill, C.border, 1, 0.35)
     local btn = new("TextButton", {
-        Text = (options[1] or "-") .. " ▾", Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = C.text,
+        Text = (options[1] or "-") .. "  ▾", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Right, BackgroundTransparency = 1, AutoButtonColor = false,
         TextTruncate = Enum.TextTruncate.AtEnd,
-        Size = UDim2.fromOffset(124, ROW), Position = UDim2.new(1, -126, 0, 0), ZIndex = 3,
-    }, f)
+        Size = UDim2.new(1, -12, 1, 0), Position = UDim2.fromOffset(6, 0), ZIndex = 3,
+    }, pill)
     local list = new("ScrollingFrame", {
-        Visible = false, BackgroundColor3 = C.panel, BorderSizePixel = 0, ZIndex = 6,
-        Size = UDim2.new(1, -4, 0, listH), Position = UDim2.new(0, 2, 0, ROW - 2),
+        Visible = false, BackgroundColor3 = C.control, BorderSizePixel = 0, ZIndex = 6,
+        Size = UDim2.new(1, -16, 0, listH), Position = UDim2.new(0, 8, 0, ROW + 1),
         CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 3,
+        ScrollBarImageColor3 = C.border,
     }, f)
-    corner(list, 6)
+    corner(list, 7)
+    stroke(list, C.border, 1, 0.2)
     new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, list)
+
     local current = options[1]
+    local optBtns = {}
     local api = { Get = function() return current end, frame = f }
+    local function paintSelected()
+        for opt, ob in pairs(optBtns) do
+            local sel = (opt == current)
+            ob.BackgroundColor3 = sel and C.accentSoft or C.control
+            ob.TextColor3 = sel and C.accent or C.text
+        end
+    end
     local function setOpen(v)
         list.Visible = v
-        f.Size = UDim2.new(1, 0, 0, v and (ROW + listH) or ROW)
+        f.Size = UDim2.new(1, 0, 0, v and (ROW + listH + 6) or ROW)
+        btn.Text = tostring(current) .. (v and "  ▴" or "  ▾")
+        tw(pStroke, TI_FAST, { Color = v and C.accent or C.border, Transparency = v and 0.1 or 0.35 })
+        tw(fStroke, TI_FAST, { Color = v and C.accent or C.border, Transparency = v and 0.25 or 0.45 })
     end
     function api.Set(opt)
         current = opt
-        btn.Text = tostring(opt) .. " ▾"
+        btn.Text = tostring(opt) .. (list.Visible and "  ▴" or "  ▾")
+        paintSelected()
         if cb then cb(opt) end
     end
     for _, opt in ipairs(options) do
         local o = new("TextButton", {
-            Text = "  " .. opt, Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = C.text,
-            TextXAlignment = Enum.TextXAlignment.Left, BackgroundColor3 = C.panel, BorderSizePixel = 0,
-            AutoButtonColor = true, Size = UDim2.new(1, 0, 0, ITEM), ZIndex = 7,
+            Text = "   " .. opt, Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.text,
+            TextXAlignment = Enum.TextXAlignment.Left, BackgroundColor3 = C.control, BorderSizePixel = 0,
+            AutoButtonColor = false, Size = UDim2.new(1, 0, 0, ITEM), ZIndex = 7,
         }, list)
-        local oc = o.MouseButton1Click:Connect(function() api.Set(opt); setOpen(false) end)
-        if UI._core then UI._core.track(oc) end
+        optBtns[opt] = o
+        bindTap(o, function() api.Set(opt); setOpen(false) end, function(down)
+            tw(o, TI_FAST, { BackgroundColor3 = down and C.controlHot or (opt == current and C.accentSoft or C.control) })
+        end)
     end
-    local bc = btn.MouseButton1Click:Connect(function() setOpen(not list.Visible) end)
-    if UI._core then UI._core.track(bc) end
+    paintSelected()
+    bindTap(btn, function() setOpen(not list.Visible) end, function(down)
+        tw(pill, TI_FAST, { BackgroundColor3 = down and C.controlHot or C.control })
+    end)
     register(page, title, api)
     return api
 end
 
+function UI.statGrid(page)
+    local g = new("Frame", {
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+    }, page)
+    new("UIGridLayout", {
+        CellSize = UDim2.new(0.5, -3, 0, 30),
+        CellPadding = UDim2.fromOffset(6, 4),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, g)
+    return g
+end
+
 function UI.stat(page, label)
-    local f = new("Frame", { BackgroundColor3 = C.panel, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 26) }, page)
-    corner(f, 6)
+    local f = new("Frame", { BackgroundColor3 = C.card, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 30) }, page)
+    corner(f, 7)
+    stroke(f, C.border, 1, 0.45)
     new("TextLabel", {
-        Text = label, Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = C.dim,
+        Text = label, Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.dim,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
-        Size = UDim2.new(0.42, -10, 1, 0), Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(0.44, -8, 1, 0), Position = UDim2.fromOffset(9, 0),
     }, f)
     local v = new("TextLabel", {
         Text = "", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Right, BackgroundTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd,
-        Size = UDim2.new(0.58, -10, 1, 0), Position = UDim2.new(0.42, 0, 0, 0),
+        Size = UDim2.new(0.56, -8, 1, 0), Position = UDim2.new(0.44, 0, 0, 0),
     }, f)
-    new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 3) }, page)
     return v
 end
 
 function UI.textbox(page, placeholder, cb)
-    local f = rowBase(page, 38)
+    local f = new("Frame", {
+        BackgroundColor3 = C.card, BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 34),
+    }, page)
+    corner(f, 8)
+    stroke(f, C.border, 1, 0.45)
     local box = new("TextBox", {
         PlaceholderText = placeholder or "", Text = "", ClearTextOnFocus = false,
         Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = C.text, PlaceholderColor3 = C.dim,
-        BackgroundColor3 = C.panel, BorderSizePixel = 0, TextXAlignment = Enum.TextXAlignment.Left,
-        Size = UDim2.new(1, -4, 0, 26), Position = UDim2.new(0, 2, 0, 6),
+        BackgroundColor3 = C.control, BorderSizePixel = 0, TextXAlignment = Enum.TextXAlignment.Left,
+        Size = UDim2.new(1, -12, 0, 22), Position = UDim2.fromOffset(6, 6),
     }, f)
     corner(box, 6)
-    new("UIPadding", { PaddingLeft = UDim.new(0, 8) }, box)
-    local tc = box.FocusLost:Connect(function(enter) if cb then cb(box.Text, enter) end end)
-    if UI._core then UI._core.track(tc) end
+    local bStroke = stroke(box, C.border, 1, 0.4)
+    new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, box)
+    if UI._core then
+        UI._core.track(box.Focused:Connect(function() tw(bStroke, TI_FAST, { Color = C.accent, Transparency = 0.1 }) end))
+        UI._core.track(box.FocusLost:Connect(function(enter)
+            tw(bStroke, TI_FAST, { Color = C.border, Transparency = 0.4 })
+            if cb then cb(box.Text, enter) end
+        end))
+    else
+        box.FocusLost:Connect(function(enter) if cb then cb(box.Text, enter) end end)
+    end
     return box
 end
 
 function UI.output(page)
-    local f = new("Frame", { Size = UDim2.new(1, 0, 0, 165), BackgroundColor3 = C.side, BorderSizePixel = 0 }, page)
-    corner(f, 6)
+    local f = new("Frame", { Size = UDim2.new(1, 0, 0, 148), BackgroundColor3 = C.bar, BorderSizePixel = 0 }, page)
+    corner(f, 8)
+    stroke(f, C.border, 1, 0.35)
     return new("TextLabel", {
         Text = "", Font = Enum.Font.Code, TextSize = 10, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
         TextWrapped = true, BackgroundTransparency = 1,
-        Size = UDim2.new(1, -10, 1, -10), Position = UDim2.fromOffset(5, 5),
+        Size = UDim2.new(1, -12, 1, -12), Position = UDim2.fromOffset(6, 6),
     }, f)
 end
 
@@ -550,7 +1019,7 @@ function UI.notify(text, duration)
     if not holder then
         holder = new("Frame", {
             Name = "Toasts", BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 1),
-            Position = UDim2.new(1, -10, 1, -10), Size = UDim2.fromOffset(210, 140),
+            Position = UDim2.new(1, -10, 1, -10), Size = UDim2.fromOffset(215, 130),
         }, UI.gui)
         local l = new("UIListLayout", { Padding = UDim.new(0, 4), VerticalAlignment = Enum.VerticalAlignment.Bottom }, holder)
         l.HorizontalAlignment = Enum.HorizontalAlignment.Right
@@ -562,11 +1031,12 @@ function UI.notify(text, duration)
         if old and old.Parent then old:Destroy() end
     end
     local t = new("TextLabel", {
-        Text = "  " .. text, Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = C.text,
-        TextXAlignment = Enum.TextXAlignment.Left, BackgroundColor3 = C.panel, BorderSizePixel = 0,
+        Text = "  " .. text, Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left, BackgroundColor3 = C.card, BorderSizePixel = 0,
         Size = UDim2.new(1, 0, 0, 26), TextWrapped = true,
     }, holder)
-    corner(t, 6)
+    corner(t, 7)
+    stroke(t, C.accent, 1, 0.5)
     UI._toastList[#UI._toastList + 1] = t
     task.delay(duration or 3, function()
         if t and t.Parent then t:Destroy() end
@@ -578,10 +1048,10 @@ function UI.notify(text, duration)
 end
 
 function UI.stop()
-    UI._activeSlider = nil
+    cancelActiveGestures()
     UI._pendingDefaults, UI._loadedKeys, UI._toastList = {}, {}, {}
     if UI.gui then UI.gui:Destroy() end
-    UI.tabs, UI._current, UI.root, UI.fab = {}, nil, nil, nil
+    UI.tabs, UI._tabOrder, UI._current, UI.root, UI.fab = {}, {}, nil, nil, nil
 end
 
 return UI

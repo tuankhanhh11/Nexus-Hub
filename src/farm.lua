@@ -682,67 +682,61 @@ function M.init(Core, UI)
         end
     end))
 
-    local combat = Core.modules.combat
+    local page = UI.page("Farm")
 
-    local function buildFarm(page, mobs, bosses, saber, materials)
-        UI.toggle(page, "Auto level farm", "Quest + move to quest mob + attack", false, function(s) M.setFarm(s) end)
-        UI.toggle(page, "Farm Nearest", "Farm the nearest mob (any type, no quest)", false, function(s) M.setNearestFarm(s) end)
-        if materials then
-            UI.toggle(page, "Auto Next Island", "Auto-progress: farm the mob matching your level", false, function(s) M.setAutoNextIsland(s) end)
-        end
+    UI.section(page, "LEVEL FARM")
+    UI.toggle(page, "Auto level farm", "Quest + move to quest mob + attack", false, function(s) M.setFarm(s) end)
+    UI.toggle(page, "Farm Nearest", "Farm the nearest mob (any type, no quest)", false, function(s) M.setNearestFarm(s) end)
+    local nextIslGroup = UI.group(page, "Sea2,Sea3")
+    UI.toggle(nextIslGroup, "Auto Next Island", "Auto-progress: farm the mob matching your level", false, function(s) M.setAutoNextIsland(s) end)
+    UI.slider(page, "Height offset", "Studs above the mob", 0, 40, M.config.heightOffset, function(v) M.config.heightOffset = v end)
+    UI.toggle(page, "Bring mob", "Stack mobs on one spot under you", false, function(s) M.config.bring = s end)
+    UI.dropdown(page, "Auto equip", "Weapon to equip while farming", { "Melee", "Sword", "Gun", "Fruit" }, function(s) M.config.equipType = s end)
+    UI.toggle(page, "Auto equip on", "Equip the chosen weapon to farm with", false, function(s) M.config.equip = s end)
+
+    local function buildSeaFarm(seaTag, mobs, bosses, saber, materials)
+        local g = UI.group(page, seaTag)
         local labels = { "Auto (by level)" }
         for _, q in ipairs(mobs) do labels[#labels + 1] = q.label end
-        UI.dropdown(page, "Quest", "Target mob (Auto = by your level)", labels, function(sel)
+        UI.dropdown(g, "Quest", "Target mob (Auto = by your level)", labels, function(sel)
             if sel == "Auto (by level)" then M.selected = nil
             else for _, q in ipairs(mobs) do if q.label == sel then M.selected = q; break end end end
             M._curKey = nil
         end)
-        UI.slider(page, "Height offset", "Studs above the mob", 0, 40, M.config.heightOffset, function(v) M.config.heightOffset = v end)
-        UI.toggle(page, "Bring mob", "Stack mobs on one spot under you", false, function(s) M.config.bring = s end)
 
-        UI.toggle(page, "Auto attack (mobs)", "Attack the nearest mob (standalone)", false, function(s)
-            if combat then combat.setMobAuto(s) end
-        end)
-        UI.slider(page, "Attack range", "Mob detection radius", 1, 300, combat and combat.config.range or 120, function(v)
-            if combat then combat.config.range = v end
-        end)
-
-        UI.dropdown(page, "Auto equip", "Weapon to equip while farming", { "Melee", "Sword", "Gun", "Fruit" }, function(s) M.config.equipType = s end)
-        UI.toggle(page, "Auto equip on", "Equip the chosen weapon to farm with", false, function(s) M.config.equip = s end)
-
-        UI.section(page, "BOSS")
+        UI.section(g, "BOSS")
         local bl = {}
         for _, b in ipairs(bosses) do bl[#bl + 1] = ("%s (Lv %d)"):format(b.name, b.level) end
-        UI.dropdown(page, "Boss", "Boss to farm (long respawn)", bl, function(sel)
+        UI.dropdown(g, "Boss", "Boss to farm (long respawn)", bl, function(sel)
             for _, b in ipairs(bosses) do if ("%s (Lv %d)"):format(b.name, b.level) == sel then M.selectedBoss = b; break end end
         end)
-        UI.toggle(page, "Farm Boss", "Go to the boss and kill it on respawn", false, function(s) M.setBossFarm(s) end)
         if saber then
-            UI.toggle(page, "Auto Saber", "Farm the Saber Expert to unlock the Saber", false, function(s)
+            UI.toggle(g, "Auto Saber", "Farm the Saber Expert to unlock the Saber", false, function(s)
                 if s then for _, b in ipairs(bosses) do if b.name == "Saber Expert" then M.selectedBoss = b; break end end end
                 M.setBossFarm(s)
             end)
         end
 
         if materials then
-            UI.section(page, "MATERIALS")
+            UI.section(g, "MATERIALS")
             local mlabels = {}
             for _, m in ipairs(materials) do mlabels[#mlabels + 1] = m.mat .. "  (" .. m.mob .. ")" end
-            UI.dropdown(page, "Material", "Material to farm (its source mob)", mlabels, function(sel)
+            UI.dropdown(g, "Material", "Material to farm (its source mob)", mlabels, function(sel)
                 for _, m in ipairs(materials) do if (m.mat .. "  (" .. m.mob .. ")") == sel then M._matMob = m.mob; break end end
             end)
-            UI.toggle(page, "Material Farm", "Farm the source mob of the selected material", false, function(s) M.setMaterialFarm(s) end)
+            UI.toggle(g, "Material Farm", "Farm the source mob of the selected material", false, function(s) M.setMaterialFarm(s) end)
         end
-
-        UI.section(page, "STATS")
-        UI.dropdown(page, "Stat", "Stat to level up", M.stats, function(s) M.config.stat = s end)
-        UI.slider(page, "Amount", "Points per add", 1, 100, M.config.statAmount, function(v) M.config.statAmount = v end)
-        UI.toggle(page, "Auto add points", "Spend points continuously", false, function(s) M.setStatAuto(s) end)
     end
 
-    buildFarm(UI.page("Farm"), M.sea1, M.bosses, true, nil)
-    buildFarm(UI.page("Farm 2"), M.sea2, M.bosses2, false, M.sea2materials)
-    buildFarm(UI.page("Farm 3"), M.sea3, M.bosses3, false, M.sea3materials)
+    buildSeaFarm("Sea1", M.sea1, M.bosses, true, nil)
+    buildSeaFarm("Sea2", M.sea2, M.bosses2, false, M.sea2materials)
+    buildSeaFarm("Sea3", M.sea3, M.bosses3, false, M.sea3materials)
+    UI.toggle(page, "Farm Boss", "Go to the selected boss and kill it on respawn", false, function(s) M.setBossFarm(s) end)
+
+    UI.section(page, "STATS")
+    UI.dropdown(page, "Stat", "Stat to level up", M.stats, function(s) M.config.stat = s end)
+    UI.slider(page, "Amount", "Points per add", 1, 100, M.config.statAmount, function(v) M.config.statAmount = v end)
+    UI.toggle(page, "Auto add points", "Spend points continuously", false, function(s) M.setStatAuto(s) end)
 
     Core.register("farm", M)
     return M
