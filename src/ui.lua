@@ -24,7 +24,8 @@ local HEAD_H, SIDE_W = 44, 160
 local FAB_SIZE = 44
 local FAB_MARGIN = 6
 local DRAG_THRESHOLD = 6
-local TAP_SLOP = 8
+local TAP_SLOP = 6
+local SCROLL_SLOP = 2
 local SLIDER_SLOP = 6
 
 local TI_FAST = TweenInfo.new(0.11, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
@@ -67,7 +68,7 @@ end
 local function findScroller(inst)
     local cur = inst and inst.Parent
     while cur do
-        if cur:IsA("ScrollingFrame") then return cur end
+        if cur.IsA and cur:IsA("ScrollingFrame") then return cur end
         cur = cur.Parent
     end
     return nil
@@ -251,6 +252,7 @@ local function inputMatches(state, i, isEnd)
 end
 
 local function bindTap(target, onTap, onPress)
+    local scroller = findScroller(target)
     local conn = target.InputBegan:Connect(function(i)
         local isMouse = (i.UserInputType == Enum.UserInputType.MouseButton1)
         local isTouch = (i.UserInputType == Enum.UserInputType.Touch)
@@ -258,12 +260,28 @@ local function bindTap(target, onTap, onPress)
         if UI._activeTap or UI._activeSlider or UI._draggingHeader or UI._draggingFab then return end
         UI._activeTap = {
             input = i, isMouse = isMouse, start = i.Position, moved = false,
+            scroller = scroller,
+            startCanvas = scroller and scroller.CanvasPosition or nil,
             onTap = onTap, onPress = onPress,
         }
         if onPress then onPress(true) end
     end)
     if UI._core then UI._core.track(conn) end
     return conn
+end
+
+local function tapDragged(tap, curPos)
+    if not tap then return true end
+    if curPos and tap.start then
+        local dx, dy = curPos.X - tap.start.X, curPos.Y - tap.start.Y
+        if (dx * dx + dy * dy) >= (TAP_SLOP * TAP_SLOP) then return true end
+    end
+    if tap.scroller and tap.startCanvas then
+        local cp = tap.scroller.CanvasPosition
+        local cdx, cdy = cp.X - tap.startCanvas.X, cp.Y - tap.startCanvas.Y
+        if (cdx * cdx + cdy * cdy) >= (SCROLL_SLOP * SCROLL_SLOP) then return true end
+    end
+    return false
 end
 
 local function bindHover(target, onHover)
@@ -422,11 +440,16 @@ function UI.build(Core)
     UI.setVisible = setMenuVisible
     setMenuVisible(false)
 
-    -- Header with smooth gradient diagonal crimson ribbons (matching reference image)
+    -- Header with rounded top corners (matches root 14px so edges never poke out) + smooth fading diagonal ribbons
     local header = new("Frame", {
         Name = "Header", Size = UDim2.new(1, 0, 0, HEAD_H),
         BackgroundColor3 = C.head, BorderSizePixel = 0, ClipsDescendants = true,
     }, root)
+    corner(header, 14)
+    new("Frame", {
+        Size = UDim2.new(1, 0, 0, 14), Position = UDim2.new(0, 0, 1, -14),
+        BackgroundColor3 = C.head, BorderSizePixel = 0, ZIndex = 0,
+    }, header)
     local function addRibbon(xScale, width, colTop, colBot, baseTrans)
         local r = new("Frame", {
             Size = UDim2.fromOffset(width, 108), Position = UDim2.new(xScale, 0, 0, -32),
@@ -499,11 +522,14 @@ function UI.build(Core)
     headBtn("–", C.controlHot, -68, function() setMenuVisible(false) end)
     headBtn("×", C.roseSoft, -36, function() Core.unload() end)
 
-    -- Left Sidebar (Search + Icon Tab List)
+    -- Left Sidebar (rounded bottom-left corner matches root 14px so it never pokes past the outer frame)
     local side = new("Frame", {
         Name = "Side", Size = UDim2.new(0, SIDE_W, 1, -HEAD_H), Position = UDim2.fromOffset(0, HEAD_H),
         BackgroundColor3 = C.side, BorderSizePixel = 0,
     }, root)
+    corner(side, 14)
+    new("Frame", { Size = UDim2.new(1, 0, 0, 14), Position = UDim2.new(0, 0, 0, 0), BackgroundColor3 = C.side, BorderSizePixel = 0, ZIndex = 0 }, side)
+    new("Frame", { Size = UDim2.new(0, 14, 1, 0), Position = UDim2.new(1, -14, 0, 0), BackgroundColor3 = C.side, BorderSizePixel = 0, ZIndex = 0 }, side)
     new("Frame", {
         Size = UDim2.new(0, 1, 1, 0), Position = UDim2.new(1, -1, 0, 0),
         BackgroundColor3 = C.divider, BorderSizePixel = 0,
@@ -604,8 +630,7 @@ function UI.build(Core)
 
         local tap = UI._activeTap
         if tap and not tap.moved and inputMatches(tap, i, false) then
-            local dx, dy = i.Position.X - tap.start.X, i.Position.Y - tap.start.Y
-            if (dx * dx + dy * dy) >= (TAP_SLOP * TAP_SLOP) then
+            if tapDragged(tap, i.Position) then
                 tap.moved = true
                 if tap.onPress then tap.onPress(false) end
             end
@@ -651,8 +676,9 @@ function UI.build(Core)
         local tap = UI._activeTap
         if tap and inputMatches(tap, i, true) then
             UI._activeTap = nil
+            local scrolled = tap.moved or tapDragged(tap, i.Position)
             if tap.onPress then tap.onPress(false) end
-            if not tap.moved and tap.onTap then tap.onTap() end
+            if not scrolled and tap.onTap then tap.onTap() end
         end
 
         local sl = UI._activeSlider
@@ -1147,15 +1173,16 @@ function UI.slider(page, title, desc, min, max, default, cb)
 end
 
 function UI.dropdown(page, title, desc, options, cb)
-    local ROW, ITEM = 40, 27
-    local listH = math.min(#options, 5) * ITEM
+    local ROW, ITEM, GAP, PAD = 40, 26, 3, 5
+    local visCount = math.min(#options, 5)
+    local listH = visCount * ITEM + math.max(0, visCount - 1) * GAP + PAD * 2
     local f, fStroke = cardBase(page, ROW, title, desc, 150)
     f.ClipsDescendants = false
     local pill = new("Frame", {
         BackgroundColor3 = C.control, BorderSizePixel = 0,
         Size = UDim2.fromOffset(132, 25), Position = UDim2.new(1, -142, 0, 7),
     }, f)
-    corner(pill, 6)
+    corner(pill, 7)
     local pStroke = stroke(pill, C.border, 1, 0.25)
     local btn = new("TextButton", {
         Text = (options[1] or "-") .. "  ▾", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.text,
@@ -1163,29 +1190,37 @@ function UI.dropdown(page, title, desc, options, cb)
         TextTruncate = Enum.TextTruncate.AtEnd,
         Size = UDim2.new(1, -12, 1, 0), Position = UDim2.fromOffset(6, 0), ZIndex = 3,
     }, pill)
+    corner(btn, 7)
     local list = new("ScrollingFrame", {
         Visible = false, BackgroundColor3 = C.control, BorderSizePixel = 0, ZIndex = 6,
-        Size = UDim2.new(1, -16, 0, listH), Position = UDim2.new(0, 8, 0, ROW + 2),
+        Size = UDim2.new(1, -16, 0, listH), Position = UDim2.new(0, 8, 0, ROW + 3),
         CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 3,
         ScrollBarImageColor3 = C.border,
     }, f)
-    corner(list, 7)
+    corner(list, 9)
     stroke(list, C.border, 1, 0.15)
-    new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, list)
+    new("UIListLayout", { Padding = UDim.new(0, GAP), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+    new("UIPadding", { PaddingTop = UDim.new(0, PAD), PaddingBottom = UDim.new(0, PAD), PaddingLeft = UDim.new(0, PAD), PaddingRight = UDim.new(0, PAD) }, list)
 
     local current = options[1]
     local optBtns = {}
+    local optStrokes = {}
     local api = { Get = function() return current end, frame = f }
     local function paintSelected()
         for opt, ob in pairs(optBtns) do
             local sel = (opt == current)
-            ob.BackgroundColor3 = sel and C.accentSoft or C.control
+            ob.BackgroundColor3 = sel and C.accentSoft or C.card
             ob.TextColor3 = sel and C.accent or C.text
+            local os = optStrokes[opt]
+            if os then
+                os.Color = sel and C.accent or C.border
+                os.Transparency = sel and 0.2 or 0.6
+            end
         end
     end
     local function setOpen(v)
         list.Visible = v
-        f.Size = UDim2.new(1, 0, 0, v and (ROW + listH + 7) or ROW)
+        f.Size = UDim2.new(1, 0, 0, v and (ROW + listH + 8) or ROW)
         btn.Text = tostring(current) .. (v and "  ▴" or "  ▾")
         tw(pStroke, TI_FAST, { Color = v and C.accent or C.border, Transparency = v and 0.1 or 0.25 })
         tw(fStroke, TI_FAST, { Color = v and C.accent or C.border, Transparency = v and 0.22 or 0.35 })
@@ -1198,13 +1233,16 @@ function UI.dropdown(page, title, desc, options, cb)
     end
     for _, opt in ipairs(options) do
         local o = new("TextButton", {
-            Text = "   " .. opt, Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.text,
-            TextXAlignment = Enum.TextXAlignment.Left, BackgroundColor3 = C.control, BorderSizePixel = 0,
+            Text = "  " .. opt, Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.text,
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+            BackgroundColor3 = C.card, BorderSizePixel = 0,
             AutoButtonColor = false, Size = UDim2.new(1, 0, 0, ITEM), ZIndex = 7,
         }, list)
+        corner(o, 6)
+        optStrokes[opt] = stroke(o, C.border, 1, 0.6)
         optBtns[opt] = o
         bindTap(o, function() api.Set(opt); setOpen(false) end, function(down)
-            tw(o, TI_FAST, { BackgroundColor3 = down and C.controlHot or (opt == current and C.accentSoft or C.control) })
+            tw(o, TI_FAST, { BackgroundColor3 = down and C.controlHot or (opt == current and C.accentSoft or C.card) })
         end)
     end
     paintSelected()

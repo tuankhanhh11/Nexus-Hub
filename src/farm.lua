@@ -8,7 +8,8 @@ local LP = Players.LocalPlayer
 local M = {}
 M.config = {
     questInterval = 5, attackInterval = 0.2, heightOffset = 12,
-    hoverRange = 250,
+    hoverRange = 28,
+    attackRange = 65,
     bring = false,
     equip = true, equipType = "Melee",
     stat = "Melee", statAmount = 1,
@@ -445,25 +446,29 @@ function M._farmStep(combat, teleport)
     if target and teleport and combat then
         if target ~= M._target then M._target = target end
         local part = target:FindFirstChild("HumanoidRootPart") or target.PrimaryPart
+        local dist = (part and h) and (part.Position - h.Position).Magnitude or 1e9
         if M.config.bring then
             if not M._anchor and part and h then
-                if (part.Position - h.Position).Magnitude > M.config.hoverRange then
+                if dist > M.config.hoverRange then
                     teleport.go(part.Position + Vector3.new(0, M.config.heightOffset, 0))
                 else
                     M._anchor = part.Position
                     if teleport then teleport.cancel() end
                 end
             end
-        elseif part and h and (part.Position - h.Position).Magnitude > M.config.hoverRange then
+        elseif part and h and dist > M.config.hoverRange then
             teleport.go(part.Position + Vector3.new(0, M.config.heightOffset, 0))
         end
         if M.config.equip then M.equipWeapon(M.config.equipType) end
-        if M.config.bring then
-            combat.attackMany(list)
-        else
-            combat.attackOnce(target)
+        -- Only attack once server-tracked character is actually within range
+        if dist <= M.config.attackRange then
+            if M.config.bring then
+                combat.attackMany(list)
+            else
+                combat.attackOnce(target)
+            end
+            if combat.config.targetPlayers then combat.attackPlayersInRange(combat.config.playerRange) end
         end
-        if combat.config.targetPlayers then combat.attackPlayersInRange(combat.config.playerRange) end
         task.wait(M.config.attackInterval)
     elseif M.config.bring and M._anchor then
         task.wait(1)
@@ -574,12 +579,15 @@ function M.setBoneFarm(on)
             if best and teleport and combat then
                 M._target = best
                 local ep = best:FindFirstChild("HumanoidRootPart") or best.PrimaryPart
-                if ep and h and (ep.Position - h.Position).Magnitude > M.config.hoverRange then
+                local dist = (ep and h) and (ep.Position - h.Position).Magnitude or 1e9
+                if ep and h and dist > M.config.hoverRange then
                     teleport.go(ep.Position + Vector3.new(0, M.config.heightOffset, 0))
                 end
                 M.equipWeapon(M.config.equipType)
-                if M.config.bring then combat.attackMany(list) else combat.attackOnce(best) end
-                if combat.config.targetPlayers then combat.attackPlayersInRange(combat.config.playerRange) end
+                if dist <= M.config.attackRange then
+                    if M.config.bring then combat.attackMany(list) else combat.attackOnce(best) end
+                    if combat.config.targetPlayers then combat.attackPlayersInRange(combat.config.playerRange) end
+                end
                 task.wait(M.config.attackInterval)
             elseif teleport and h then
                 M._target = nil
@@ -657,12 +665,15 @@ function M.setNearestFarm(on)
                 M._target = target
                 local part = target:FindFirstChild("HumanoidRootPart") or target.PrimaryPart
                 local h = hrp()
-                if part and h and (part.Position - h.Position).Magnitude > M.config.hoverRange then
+                local dist = (part and h) and (part.Position - h.Position).Magnitude or 1e9
+                if part and h and dist > M.config.hoverRange then
                     teleport.go(part.Position + Vector3.new(0, M.config.heightOffset, 0))
                 end
                 if M.config.equip then M.equipWeapon(M.config.equipType) end
-                combat.attackOnce(target)
-                if combat.config.targetPlayers then combat.attackPlayersInRange(combat.config.playerRange) end
+                if dist <= M.config.attackRange then
+                    combat.attackOnce(target)
+                    if combat.config.targetPlayers then combat.attackPlayersInRange(combat.config.playerRange) end
+                end
             else
                 M._target = nil
             end
@@ -691,11 +702,12 @@ function M.setBossFarm(on)
                     M._target = target
                     local part = target:FindFirstChild("HumanoidRootPart") or target.PrimaryPart
                     local h = hrp()
-                    if part and h and teleport and (part.Position - h.Position).Magnitude > M.config.hoverRange then
+                    local dist = (part and h) and (part.Position - h.Position).Magnitude or 1e9
+                    if part and h and teleport and dist > M.config.hoverRange then
                         teleport.go(part.Position + Vector3.new(0, M.config.heightOffset, 0))
                     end
                     if M.config.equip then M.equipWeapon(M.config.equipType) end
-                    if combat then
+                    if combat and dist <= M.config.attackRange then
                         combat.attackOnce(target)
                         if combat.config.targetPlayers then combat.attackPlayersInRange(combat.config.playerRange) end
                     end
@@ -742,20 +754,24 @@ function M.init(Core, UI)
     M._core, M._ui = Core, UI
 
     local cachedY, cachedOffset = nil, Vector3.zero
-    Core.track(RunService.Heartbeat:Connect(function()
+    -- Run on Stepped (before physics & server replication) and NEVER overwrite CFrame during an active tween.
+    Core.track(RunService.Stepped:Connect(function()
         if not (M._farmOn or M._bossOn or M._nearestOn or M._boneOn) then return end
+        local tp = M._core and M._core.modules.teleport
+        if tp and tp.isActive and tp.isActive() then return end
         local h = hrp()
         if not h then return end
         if h.Anchored then h.Anchored = false end
-        h.AssemblyLinearVelocity = Vector3.zero
         if M._collecting then return end
 
         local oy = M.config.heightOffset
         if oy ~= cachedY then cachedY, cachedOffset = oy, Vector3.new(0, oy, 0) end
 
         if M.config.bring and M._anchor then
-            h.CFrame = CFrame.new(M._anchor + cachedOffset)
-            h.AssemblyLinearVelocity = Vector3.zero
+            if (h.Position - (M._anchor + cachedOffset)).Magnitude <= M.config.hoverRange then
+                h.CFrame = CFrame.new(M._anchor + cachedOffset) * h.CFrame.Rotation
+                h.AssemblyLinearVelocity = Vector3.zero
+            end
             local mobName = M._mobName
             if mobName then
                 local mobLower = mobName:lower()
@@ -783,8 +799,8 @@ function M.init(Core, UI)
         else
             local t = M._target
             local part = t and (t:FindFirstChild("HumanoidRootPart") or t.PrimaryPart)
-            if part and (part.Position - h.Position).Magnitude < M.config.hoverRange then
-                h.CFrame = CFrame.new(part.Position + cachedOffset)
+            if part and (part.Position - h.Position).Magnitude <= M.config.hoverRange then
+                h.CFrame = CFrame.new(part.Position + cachedOffset) * h.CFrame.Rotation
                 h.AssemblyLinearVelocity = Vector3.zero
             end
         end

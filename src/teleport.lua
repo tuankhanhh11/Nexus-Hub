@@ -10,6 +10,8 @@ M.config = { speed = 200, autoStop = true }   -- autoStop cancels active tween w
 M._tween = nil
 M._tweenConn = nil
 M._tweenTarget = nil
+M._flyBV = nil
+M._savedCollide = {}
 M._charParts = {}
 M.waypoints = {}
 
@@ -93,12 +95,48 @@ M.bosses = {
 
 function M.hrp() local ch = LP and LP.Character; return ch and ch:FindFirstChild("HumanoidRootPart") end
 function M.isActive() return M._tween ~= nil end
+
+local function restoreCollide()
+    local player = M._core and M._core.modules.player
+    if player and player.config and player.config.noclip then
+        M._savedCollide = {}
+        return
+    end
+    for part, was in pairs(M._savedCollide) do
+        if part and part.Parent then pcall(function() part.CanCollide = was end) end
+    end
+    M._savedCollide = {}
+end
+
+local function clearFlyBV()
+    if M._flyBV then
+        pcall(function() M._flyBV:Destroy() end)
+        M._flyBV = nil
+    end
+end
+
+local function ensureFlyBV(hrp)
+    if not hrp then return end
+    if M._flyBV and M._flyBV.Parent == hrp then return M._flyBV end
+    clearFlyBV()
+    local existing = hrp:FindFirstChild("__NexusFlyBV")
+    if existing then existing:Destroy() end
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = "__NexusFlyBV"
+    bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+    bv.Velocity = Vector3.zero
+    bv.P = 1250
+    bv.Parent = hrp
+    M._flyBV = bv
+    return bv
+end
+
 function M.cancel()
     M._tweenTarget = nil
     if M._tweenConn then pcall(function() M._tweenConn:Disconnect() end); M._tweenConn = nil end
     if M._tween then pcall(function() M._tween:Cancel() end); M._tween = nil end
-    local h = M.hrp()
-    if h then h.AssemblyLinearVelocity = Vector3.zero end
+    clearFlyBV()
+    restoreCollide()
 end
 function M.autoCancel()
     if M.config.autoStop and M._tween then M.cancel() end
@@ -108,27 +146,31 @@ function M.go(pos)
     local hrp = M.hrp()
     if not hrp or not pos then return end
     local dist = (hrp.Position - pos).Magnitude
-    -- Avoid TweenService churn for tiny hops
-    if dist <= 10 then
+    if dist <= 2 then
         M.cancel()
-        hrp.CFrame = CFrame.new(pos)
-        hrp.AssemblyLinearVelocity = Vector3.zero
         return
     end
     -- Skip recreating tween if already flying to virtually the same point
     if M._tween and M._tweenTarget and (M._tweenTarget - pos).Magnitude < 4 then
         return M._tween
     end
-    local t = math.clamp(dist / math.max(M.config.speed, 1), 0.05, 90)
-    M.cancel()
+    local speed = math.max(M.config.speed, 1)
+    local t = math.clamp(dist / speed, 0.05, 90)
+    if M._tweenConn then pcall(function() M._tweenConn:Disconnect() end); M._tweenConn = nil end
+    if M._tween then pcall(function() M._tween:Cancel() end); M._tween = nil end
+    ensureFlyBV(hrp)
     M._tweenTarget = pos
-    local tw = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), { CFrame = CFrame.new(pos) })
+    -- Preserve horizontal facing direction cleanly while moving
+    local goal = CFrame.new(pos) * hrp.CFrame.Rotation
+    local tw = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), { CFrame = goal })
     M._tween = tw
     M._tweenConn = tw.Completed:Connect(function()
         if M._tween == tw then
             M._tween = nil
             M._tweenTarget = nil
             if M._tweenConn then M._tweenConn:Disconnect(); M._tweenConn = nil end
+            clearFlyBV()
+            restoreCollide()
         end
     end)
     tw:Play()
@@ -246,16 +288,16 @@ function M.init(Core, UI)
     Core.track(LP.CharacterAdded:Connect(bindCharParts))
     Core.onCleanup(clearCharConns)
 
-    -- During a tween: zero velocity + noclip. Never Anchor the char — BF then rejects every hit.
-    Core.track(RunService.Heartbeat:Connect(function()
-        if M._tween then
-            local ch = LP.Character
-            local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-            if hrp then hrp.AssemblyLinearVelocity = Vector3.zero end
-            local parts = M._charParts
-            for i = 1, #parts do
-                local part = parts[i]
-                if part.Parent and part.CanCollide then part.CanCollide = false end
+    -- During a tween: Stepped noclip before physics step; restore original CanCollide when done.
+    -- Never Anchor the char or zero AssemblyLinearVelocity on Heartbeat (causes server desync).
+    Core.track(RunService.Stepped:Connect(function()
+        if not M._tween then return end
+        local parts = M._charParts
+        for i = 1, #parts do
+            local part = parts[i]
+            if part.Parent and part.CanCollide then
+                if M._savedCollide[part] == nil then M._savedCollide[part] = true end
+                part.CanCollide = false
             end
         end
     end))
