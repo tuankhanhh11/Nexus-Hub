@@ -91,7 +91,7 @@ function M.init(Core, UI)
             end
             if realmMod then
                 local ok, sea = pcall(function() return realmMod.getCurrentSeaAsync() end)
-                if ok and sea then M.sea = sea; UI.setSea(sea) end
+                if ok and sea and sea ~= M.sea then M.sea = sea; UI.setSea(sea) end
             end
         end
         if UI.gui and UI.gui.Enabled and (not UI.root or UI.root.Visible) and page.Visible then

@@ -5,7 +5,8 @@ local GuiService = game:GetService("GuiService")
 local TweenService = game:GetService("TweenService")
 
 local UI = {}
-UI.LOGO_ASSET = "" -- Paste your custom logo asset ID (e.g. "rbxassetid://123456789") here
+UI.LOGO_ASSET = "rbxassetid://98912906638251" -- Main HUD logo (Image ID)
+UI.TOGGLE_LOGO_ASSET = "rbxassetid://71832892773498" -- Floating toggle button logo (Image ID)
 UI.tabs = {}
 UI._tabOrder = {}
 UI._current = nil
@@ -114,32 +115,34 @@ local function stroke(o, color, thickness, transparency)
     }, o)
 end
 
--- Brand mark: uses UI.LOGO_ASSET when provided, else a clean stylized "N" fallback
-local function buildLogoMark(parent, size, pos, color)
-    if UI.LOGO_ASSET and UI.LOGO_ASSET ~= "" then
+-- Brand mark: uses assetId when provided, else a clean stylized "N" fallback
+local function buildLogoMark(parent, size, pos, color, assetId, zIndex, cornerRadius)
+    local z = zIndex or 5
+    if assetId and assetId ~= "" then
         local img = new("ImageLabel", {
-            Image = UI.LOGO_ASSET, ImageColor3 = Color3.new(1, 1, 1),
+            Image = assetId, ImageColor3 = Color3.new(1, 1, 1),
             ScaleType = Enum.ScaleType.Fit, BackgroundTransparency = 1,
-            Size = UDim2.fromOffset(size, size), Position = pos, ZIndex = 5,
+            Size = UDim2.fromOffset(size, size), Position = pos, ZIndex = z,
         }, parent)
+        if cornerRadius and cornerRadius > 0 then corner(img, cornerRadius) end
         return { { obj = img, prop = "ImageColor3", isLogo = true } }
     end
     local wrap = new("Frame", {
         Size = UDim2.fromOffset(size, size), Position = pos,
-        BackgroundTransparency = 1, ZIndex = 5,
+        BackgroundTransparency = 1, ZIndex = z,
     }, parent)
     local t = math.max(2, math.floor(size * 0.22))
     local left = new("Frame", {
         Size = UDim2.fromOffset(t, size - 2), Position = UDim2.fromOffset(2, 1),
-        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 14, ZIndex = 5,
+        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 14, ZIndex = z,
     }, wrap); corner(left, 2)
     local diag = new("Frame", {
         Size = UDim2.fromOffset(t, size), Position = UDim2.fromOffset(math.floor((size - t) * 0.5), 0),
-        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = -26, ZIndex = 5,
+        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = -26, ZIndex = z,
     }, wrap); corner(diag, 2)
     local right = new("Frame", {
         Size = UDim2.fromOffset(t, size - 2), Position = UDim2.fromOffset(size - t - 2, 1),
-        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 14, ZIndex = 5,
+        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 14, ZIndex = z,
     }, wrap); corner(right, 2)
     return {
         { obj = left, prop = "BackgroundColor3" },
@@ -355,7 +358,16 @@ function UI.build(Core)
     }, gui)
     corner(fab, 13)
     local fabStroke = stroke(fab, C.border, 1.5, 0.05)
-    local fabLogo = buildLogoMark(fab, 20, UDim2.fromOffset(12, 12), C.accent)
+    local hasFabLogo = UI.TOGGLE_LOGO_ASSET and UI.TOGGLE_LOGO_ASSET ~= ""
+    local fabLogo = buildLogoMark(
+        fab,
+        hasFabLogo and 32 or 20,
+        hasFabLogo and UDim2.fromOffset(6, 6) or UDim2.fromOffset(12, 12),
+        C.accent,
+        UI.TOGGLE_LOGO_ASSET,
+        31,
+        hasFabLogo and 8 or 0
+    )
     local fabDot = new("Frame", {
         Size = UDim2.fromOffset(7, 7), Position = UDim2.new(1, -10, 0, 4),
         BackgroundColor3 = C.dim, BorderSizePixel = 0, ZIndex = 32,
@@ -480,7 +492,16 @@ function UI.build(Core)
     }, header)
 
     -- Brand mark + clean "Nexus Hub" split color title
-    buildLogoMark(header, 22, UDim2.new(0, 14, 0.5, -11), C.accent)
+    local hasHudLogo = UI.LOGO_ASSET and UI.LOGO_ASSET ~= ""
+    buildLogoMark(
+        header,
+        hasHudLogo and 26 or 22,
+        hasHudLogo and UDim2.new(0, 12, 0.5, -13) or UDim2.new(0, 14, 0.5, -11),
+        C.accent,
+        UI.LOGO_ASSET,
+        5,
+        hasHudLogo and 5 or 0
+    )
     new("TextLabel", {
         Text = "Nexus", Font = Enum.Font.GothamBlack, TextSize = 16, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,

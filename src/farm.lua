@@ -305,10 +305,22 @@ function M.bestForLevel()
 end
 
 function M.aliveMobs(name)
-    local folder, list = workspace:FindFirstChild("Enemies"), {}
+    local want, list = name:lower(), {}
+    if M._core and M._core.getEnemies then
+        local entries = M._core.getEnemies()
+        for i = 1, #entries do
+            local entry = entries[i]
+            if entry.nameLower == want then
+                local hum = M._core.enemyParts(entry)
+                if hum and hum.Health > 0 then list[#list + 1] = entry.model end
+            end
+        end
+        return list
+    end
+    local folder = workspace:FindFirstChild("Enemies")
     if folder then
         for _, e in ipairs(folder:GetChildren()) do
-            if e.Name:lower() == name:lower() then
+            if e.Name:lower() == want then
                 local hum = e:FindFirstChildOfClass("Humanoid")
                 if hum and hum.Health > 0 then list[#list + 1] = e end
             end
@@ -318,15 +330,31 @@ function M.aliveMobs(name)
 end
 
 function M.nearestMob(name)
-    local h, folder = hrp(), workspace:FindFirstChild("Enemies")
-    if not h or not folder then return end
-    local best, bestD
+    local h = hrp()
+    if not h then return end
+    local want, myPos, best, bestD = name:lower(), h.Position, nil, nil
+    if M._core and M._core.getEnemies then
+        local entries = M._core.getEnemies()
+        for i = 1, #entries do
+            local entry = entries[i]
+            if entry.nameLower == want then
+                local hum, part = M._core.enemyParts(entry)
+                if hum and hum.Health > 0 and part then
+                    local d = (part.Position - myPos).Magnitude
+                    if not bestD or d < bestD then best, bestD = entry.model, d end
+                end
+            end
+        end
+        return best
+    end
+    local folder = workspace:FindFirstChild("Enemies")
+    if not folder then return end
     for _, e in ipairs(folder:GetChildren()) do
-        if e.Name:lower() == name:lower() then
+        if e.Name:lower() == want then
             local hum = e:FindFirstChildOfClass("Humanoid")
             local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
             if hum and hum.Health > 0 and part then
-                local d = (part.Position - h.Position).Magnitude
+                local d = (part.Position - myPos).Magnitude
                 if not bestD or d < bestD then best, bestD = e, d end
             end
         end
@@ -508,10 +536,11 @@ function M._runFarmLoop()
 end
 
 function M.startWatchdog()
-    if M._watchdogOn then return end
+    M._watchGen = (M._watchGen or 0) + 1
+    local wgen = M._watchGen
     M._watchdogOn = true
     M._core.spawn(function()
-        while M._farmOn do
+        while M._farmOn and M._watchGen == wgen do
             local now = os.clock()
             if M._lastTick and now > (M._busyUntil or 0) and (now - M._lastTick) > 4 then
                 if M._core then M._core.warn("farm watchdog: restarting loop") end
@@ -522,7 +551,7 @@ function M.startWatchdog()
             end
             task.wait(2)
         end
-        M._watchdogOn = false
+        if M._watchGen == wgen then M._watchdogOn = false end
     end)
 end
 
@@ -539,10 +568,12 @@ function M.stopAll()
     autoCancelTween()
     M._farmOn, M._bossOn, M._nearestOn, M._boneOn = false, false, false, false
     M._farmGen = (M._farmGen or 0) + 1
+    M._watchGen = (M._watchGen or 0) + 1
     M._nearestGen = (M._nearestGen or 0) + 1
     M._bossGen = (M._bossGen or 0) + 1
     M._boneGen = (M._boneGen or 0) + 1
     M._target, M._anchor, M._collecting = nil, nil, false
+    if M._syncStepConn then M._syncStepConn() end
     local fr = M._core and M._core.modules.fruits
     if fr and fr._chestOn then fr.setChestFarm(false) end
     M._syncFarmUI(M.farmMode, false)
@@ -553,6 +584,7 @@ function M.setBoneFarm(on)
     M._boneOn = on and true or false
     M._boneGen = (M._boneGen or 0) + 1
     if on then M._farmOn, M._bossOn, M._nearestOn = false, false, false end
+    if M._syncStepConn then M._syncStepConn() end
     if not (on and M._core) then return end
     local gen = M._boneGen
     M._target, M._anchor = nil, nil
@@ -560,18 +592,19 @@ function M.setBoneFarm(on)
         local combat, teleport = M._core.modules.combat, M._core.modules.teleport
         if combat and combat.setupHitId then combat.setupHitId() end
         while M._boneOn and M._boneGen == gen do
-            local h, folder = hrp(), workspace:FindFirstChild("Enemies")
+            local h = hrp()
             local list, best, bestD = {}, nil, nil
-            if h and folder then
+            if h then
                 local myPos = h.Position
-                for _, e in ipairs(folder:GetChildren()) do
-                    if M.boneMobs[e.Name:lower()] then
-                        local hum = e:FindFirstChildOfClass("Humanoid")
-                        local ep = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                local entries = M._core.getEnemies()
+                for i = 1, #entries do
+                    local entry = entries[i]
+                    if M.boneMobs[entry.nameLower] then
+                        local hum, ep = M._core.enemyParts(entry)
                         if hum and hum.Health > 0 and ep then
-                            list[#list + 1] = e
+                            list[#list + 1] = entry.model
                             local d = (ep.Position - myPos).Magnitude
-                            if not bestD or d < bestD then best, bestD = e, d end
+                            if not bestD or d < bestD then best, bestD = entry.model, d end
                         end
                     end
                 end
@@ -631,6 +664,7 @@ function M.setFarm(on)
     autoCancelTween()
     M._farmOn = on
     if on then M._bossOn, M._nearestOn, M._boneOn = false, false, false end
+    if M._syncStepConn then M._syncStepConn() end
     if not M._core then return end
     M._curKey, M._target, M._collecting, M._anchor = nil, nil, false, nil
     M._killCount, M._killReq, M._prevAlive = 0, 8, nil
@@ -653,6 +687,7 @@ function M.setNearestFarm(on)
     M._nearestOn = on
     M._nearestGen = (M._nearestGen or 0) + 1
     if on then M._farmOn, M._bossOn, M._boneOn = false, false, false end
+    if M._syncStepConn then M._syncStepConn() end
     if not (on and M._core) then return end
     local gen = M._nearestGen
     M._mobName, M._anchor, M._target = nil, nil, nil
@@ -688,6 +723,7 @@ function M.setBossFarm(on)
     M._bossOn = on
     M._bossGen = (M._bossGen or 0) + 1
     if on then M._farmOn, M._nearestOn, M._boneOn = false, false, false end
+    if M._syncStepConn then M._syncStepConn() end
     if not (on and M._core) then return end
     local gen = M._bossGen
     M._target = nil
@@ -746,6 +782,8 @@ end
 
 function M.stop()
     M._statAuto, M._farmOn, M._bossOn, M._nearestOn, M._boneOn = false, false, false, false, false
+    M._watchGen = (M._watchGen or 0) + 1
+    if M._syncStepConn then M._syncStepConn() end
     local h = hrp()
     if h and h.Anchored then h.Anchored = false end
 end
@@ -754,35 +792,42 @@ function M.init(Core, UI)
     M._core, M._ui = Core, UI
 
     local cachedY, cachedOffset = nil, Vector3.zero
-    -- Run on Stepped (before physics & server replication) and NEVER overwrite CFrame during an active tween.
-    Core.track(RunService.Stepped:Connect(function()
-        if not (M._farmOn or M._bossOn or M._nearestOn or M._boneOn) then return end
-        local tp = M._core and M._core.modules.teleport
-        if tp and tp.isActive and tp.isActive() then return end
-        local h = hrp()
-        if not h then return end
-        if h.Anchored then h.Anchored = false end
-        if M._collecting then return end
+    local cachedMobName, cachedMobLower = nil, nil
+    local function dropStepConn()
+        if M._stepConn then pcall(function() M._stepConn:Disconnect() end); M._stepConn = nil end
+    end
+    -- Lazy Stepped loop: connected only while a farm mode is active, zero idle overhead otherwise.
+    M._syncStepConn = function()
+        if not (M._farmOn or M._bossOn or M._nearestOn or M._boneOn) then dropStepConn(); return end
+        if M._stepConn then return end
+        M._stepConn = RunService.Stepped:Connect(function()
+            if not (M._farmOn or M._bossOn or M._nearestOn or M._boneOn) then dropStepConn(); return end
+            local tp = M._core and M._core.modules.teleport
+            if tp and tp.isActive and tp.isActive() then return end
+            local h = hrp()
+            if not h then return end
+            if h.Anchored then h.Anchored = false end
+            if M._collecting then return end
 
-        local oy = M.config.heightOffset
-        if oy ~= cachedY then cachedY, cachedOffset = oy, Vector3.new(0, oy, 0) end
+            local oy = M.config.heightOffset
+            if oy ~= cachedY then cachedY, cachedOffset = oy, Vector3.new(0, oy, 0) end
 
-        if M.config.bring and M._anchor then
-            if (h.Position - (M._anchor + cachedOffset)).Magnitude <= M.config.hoverRange then
-                h.CFrame = CFrame.new(M._anchor + cachedOffset) * h.CFrame.Rotation
-                h.AssemblyLinearVelocity = Vector3.zero
-            end
-            local mobName = M._mobName
-            if mobName then
-                local mobLower = mobName:lower()
-                local folder = workspace:FindFirstChild("Enemies")
-                if folder then
+            if M.config.bring and M._anchor then
+                if (h.Position - (M._anchor + cachedOffset)).Magnitude <= M.config.hoverRange then
+                    h.CFrame = CFrame.new(M._anchor + cachedOffset) * h.CFrame.Rotation
+                    h.AssemblyLinearVelocity = Vector3.zero
+                end
+                local mobName = M._mobName
+                if mobName then
+                    if mobName ~= cachedMobName then cachedMobName, cachedMobLower = mobName, mobName:lower() end
                     local anchorCF = CFrame.new(M._anchor)
-                    for _, e in ipairs(folder:GetChildren()) do
-                        if e.Name:lower() == mobLower then
-                            local hum = e:FindFirstChildOfClass("Humanoid")
-                            local ep = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                    local entries = Core.getEnemies()
+                    for i = 1, #entries do
+                        local entry = entries[i]
+                        if entry.nameLower == cachedMobLower then
+                            local hum, ep = Core.enemyParts(entry)
                             if hum and hum.Health > 0 and ep then
+                                local e = entry.model
                                 if not M._decollided[e] then
                                     for _, bp in ipairs(e:GetDescendants()) do
                                         if bp:IsA("BasePart") then bp.CanCollide = false end
@@ -795,16 +840,18 @@ function M.init(Core, UI)
                         end
                     end
                 end
+            else
+                local t = M._target
+                local part = t and (t:FindFirstChild("HumanoidRootPart") or t.PrimaryPart)
+                if part and (part.Position - h.Position).Magnitude <= M.config.hoverRange then
+                    h.CFrame = CFrame.new(part.Position + cachedOffset) * h.CFrame.Rotation
+                    h.AssemblyLinearVelocity = Vector3.zero
+                end
             end
-        else
-            local t = M._target
-            local part = t and (t:FindFirstChild("HumanoidRootPart") or t.PrimaryPart)
-            if part and (part.Position - h.Position).Magnitude <= M.config.hoverRange then
-                h.CFrame = CFrame.new(part.Position + cachedOffset) * h.CFrame.Rotation
-                h.AssemblyLinearVelocity = Vector3.zero
-            end
-        end
-    end))
+        end)
+    end
+    Core.onCleanup(dropStepConn)
+    M._syncStepConn()
 
     local page = UI.page("Farm")
 

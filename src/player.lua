@@ -43,11 +43,19 @@ function M.others()
     return t
 end
 
+local function dropConn(key)
+    local c = M[key]
+    if c then pcall(function() c:Disconnect() end); M[key] = nil end
+end
+
 function M.setESP(on)
     M._espOn = on
     if not on then
+        dropConn("_espConn")
         for _, e in pairs(M._esp) do pcall(function() e.hl:Destroy(); e.bb:Destroy() end) end
         M._esp = {}
+    elseif M._syncEspConn then
+        M._syncEspConn()
     end
 end
 
@@ -109,6 +117,7 @@ function M.setAntiAfk(on) M.config.antiAfk = on and true or false end
 function M.stop()
     M.setESP(false)
     M.config.ken, M.config.buso = false, false
+    dropConn("_espConn"); dropConn("_noclipConn"); dropConn("_statConn"); dropConn("_waterConn")
     if M._platform then M._platform:Destroy(); M._platform = nil end
     local h = myHum()
     if h then h.WalkSpeed = 16 end
@@ -135,11 +144,11 @@ function M.init(Core, UI)
     local page = UI.page("Settings")
 
     UI.section(page, "MOBILITY")
-    UI.toggle(page, "NoClip", "Walk through walls", false, function(s) M.config.noclip = s end)
-    UI.toggle(page, "Walk on Water", "Invisible platform over water", true, function(s) M.config.walkWater = s end)
-    UI.toggle(page, "Speed boost", "Faster walk speed", false, function(s) M.config.speedOn = s end)
+    UI.toggle(page, "NoClip", "Walk through walls", false, function(s) M.config.noclip = s; if M._syncNoclipConn then M._syncNoclipConn() end end)
+    UI.toggle(page, "Walk on Water", "Invisible platform over water", true, function(s) M.config.walkWater = s; if M._syncWaterConn then M._syncWaterConn() end end)
+    UI.toggle(page, "Speed boost", "Faster walk speed", false, function(s) M.config.speedOn = s; if M._syncStatConn then M._syncStatConn() end end)
     UI.slider(page, "Walk speed", "Speed value", 16, 300, M.config.walkSpeed, function(v) M.config.walkSpeed = v end)
-    UI.toggle(page, "Super jump", "Higher jump", false, function(s) M.config.jumpOn = s end)
+    UI.toggle(page, "Super jump", "Higher jump", false, function(s) M.config.jumpOn = s; if M._syncStatConn then M._syncStatConn() end end)
     UI.slider(page, "Jump power", "Jump value", 50, 500, M.config.jumpPower, function(v) M.config.jumpPower = v end)
 
     UI.section(page, "HAKI")
@@ -158,97 +167,107 @@ function M.init(Core, UI)
     end))
 
     local espAcc = 0
-    Core.track(RunService.Heartbeat:Connect(function(dt)
-        if not M._espOn then return end
-        espAcc = espAcc + dt
-        if espAcc < 0.15 then return end
-        espAcc = 0
-        local mh = myHrp()
-        local myPos = mh and mh.Position
-        for _, p in ipairs(Players:GetPlayers()) do
-            local ch = p ~= LP and p.Character
-            if ch then
-                local e = M._esp[p]
-                if e and e.char ~= ch then pcall(function() e.hl:Destroy(); e.bb:Destroy() end); e, M._esp[p] = nil, nil end
-                if not e then e = makeEsp(ch); M._esp[p] = e end
-                local h = hrp(ch)
-                local d = (h and myPos) and math.floor((h.Position - myPos).Magnitude) or 0
-                if e.lastDist ~= d then
-                    e.lastDist = d
-                    e.lbl.Text = p.Name .. "\n" .. d .. "m"
+    M._syncEspConn = function()
+        if not M._espOn then dropConn("_espConn"); return end
+        if M._espConn then return end
+        espAcc = 0.15
+        M._espConn = RunService.Heartbeat:Connect(function(dt)
+            if not M._espOn then dropConn("_espConn"); return end
+            espAcc = espAcc + dt
+            if espAcc < 0.15 then return end
+            espAcc = 0
+            local mh = myHrp()
+            local myPos = mh and mh.Position
+            for _, p in ipairs(Players:GetPlayers()) do
+                local ch = p ~= LP and p.Character
+                if ch then
+                    local e = M._esp[p]
+                    if e and e.char ~= ch then pcall(function() e.hl:Destroy(); e.bb:Destroy() end); e, M._esp[p] = nil, nil end
+                    if not e then e = makeEsp(ch); M._esp[p] = e end
+                    local h = hrp(ch)
+                    local d = (h and myPos) and math.floor((h.Position - myPos).Magnitude) or 0
+                    if e.lastDist ~= d then
+                        e.lastDist = d
+                        e.lbl.Text = p.Name .. "\n" .. d .. "m"
+                    end
                 end
-            end
-        end
-    end))
-
-    local charParts = {}
-    local charConns = {}
-    local function clearCharConns()
-        for i = 1, #charConns do pcall(function() charConns[i]:Disconnect() end) end
-        charConns = {}
-    end
-    local function bindCharParts(ch)
-        clearCharConns()
-        charParts = {}
-        if not ch then return end
-        for _, d in ipairs(ch:GetDescendants()) do
-            if d:IsA("BasePart") then charParts[#charParts + 1] = d end
-        end
-        charConns[#charConns + 1] = ch.DescendantAdded:Connect(function(d)
-            if d:IsA("BasePart") then charParts[#charParts + 1] = d end
-        end)
-        charConns[#charConns + 1] = ch.DescendantRemoving:Connect(function(d)
-            for i = #charParts, 1, -1 do
-                if charParts[i] == d then table.remove(charParts, i); break end
             end
         end)
     end
-    bindCharParts(LP.Character)
-    Core.track(LP.CharacterAdded:Connect(bindCharParts))
-    Core.onCleanup(clearCharConns)
 
-    Core.track(RunService.Stepped:Connect(function()
-        if not M.config.noclip then return end
-        for i = 1, #charParts do
-            local part = charParts[i]
-            if part.Parent and part.CanCollide then part.CanCollide = false end
-        end
-    end))
-
-    -- RenderStepped runs after the game's own controller, so our values win the frame.
-    Core.track(RunService.RenderStepped:Connect(function()
-        local h = myHum()
-        if h then
-            if M.config.speedOn then h.WalkSpeed = M.config.walkSpeed end
-            if M.config.jumpOn then h.UseJumpPower = true; h.JumpPower = M.config.jumpPower end
-        end
-    end))
-
-    Core.track(RunService.Heartbeat:Connect(function()
-        local hp = myHrp()
-        local h = myHum()
-        -- Pause the platform while farming: Sea 3 submerged islands are underwater, and the
-        -- platform would shove the character back up to the surface, away from the mobs.
-        local farm = M._core and M._core.modules.farm
-        local farming = farm and (farm._farmOn or farm._bossOn or farm._nearestOn)
-        if M.config.walkWater and not farming and hp and h then
-            local swimming = (h:GetState() == Enum.HumanoidStateType.Swimming)
-            if swimming and not M._platform then
-                M._platform = Instance.new("Part")
-                M._platform.Size = Vector3.new(30, 1, 30); M._platform.Anchored = true
-                M._platform.CanCollide = true; M._platform.Transparency = 1; M._platform.Parent = workspace
-                M._waterY = hp.Position.Y - 1
+    -- Reuse shared character parts list from Core (eliminates duplicate Descendant listeners).
+    M._syncNoclipConn = function()
+        if not M.config.noclip then dropConn("_noclipConn"); return end
+        if M._noclipConn then return end
+        M._noclipConn = RunService.Stepped:Connect(function()
+            if not M.config.noclip then dropConn("_noclipConn"); return end
+            local charParts = Core.getCharParts()
+            for i = 1, #charParts do
+                local part = charParts[i]
+                if part.Parent and part.CanCollide then part.CanCollide = false end
             end
-            if M._platform then
-                M._platform.Position = Vector3.new(hp.Position.X, M._waterY, hp.Position.Z)
-                if hp.Position.Y < M._waterY + 1 then
-                    hp.CFrame = CFrame.new(hp.Position.X, M._waterY + 3, hp.Position.Z)
+        end)
+    end
+
+    -- RenderStepped runs after the game's own controller; only connected when speed or jump is active.
+    M._syncStatConn = function()
+        if not (M.config.speedOn or M.config.jumpOn) then dropConn("_statConn"); return end
+        if M._statConn then return end
+        M._statConn = RunService.RenderStepped:Connect(function()
+            if not (M.config.speedOn or M.config.jumpOn) then dropConn("_statConn"); return end
+            local h = myHum()
+            if h then
+                if M.config.speedOn and h.WalkSpeed ~= M.config.walkSpeed then h.WalkSpeed = M.config.walkSpeed end
+                if M.config.jumpOn then
+                    if not h.UseJumpPower then h.UseJumpPower = true end
+                    if h.JumpPower ~= M.config.jumpPower then h.JumpPower = M.config.jumpPower end
                 end
             end
-        elseif M._platform then
-            M._platform:Destroy(); M._platform = nil
+        end)
+    end
+
+    M._syncWaterConn = function()
+        if not M.config.walkWater then
+            dropConn("_waterConn")
+            if M._platform then M._platform:Destroy(); M._platform = nil end
+            return
         end
-    end))
+        if M._waterConn then return end
+        M._waterConn = RunService.Heartbeat:Connect(function()
+            if not M.config.walkWater then
+                dropConn("_waterConn")
+                if M._platform then M._platform:Destroy(); M._platform = nil end
+                return
+            end
+            local hp = myHrp()
+            local h = myHum()
+            -- Pause the platform while farming (including bone farm): Sea 3 submerged islands are underwater.
+            local farm = M._core and M._core.modules.farm
+            local farming = farm and (farm._farmOn or farm._boneOn or farm._bossOn or farm._nearestOn)
+            if not farming and hp and h then
+                local swimming = (h:GetState() == Enum.HumanoidStateType.Swimming)
+                if swimming and not M._platform then
+                    M._platform = Instance.new("Part")
+                    M._platform.Size = Vector3.new(30, 1, 30); M._platform.Anchored = true
+                    M._platform.CanCollide = true; M._platform.Transparency = 1; M._platform.Parent = workspace
+                    M._waterY = hp.Position.Y - 1
+                end
+                if M._platform then
+                    M._platform.Position = Vector3.new(hp.Position.X, M._waterY, hp.Position.Z)
+                    if hp.Position.Y < M._waterY + 1 then
+                        hp.CFrame = CFrame.new(hp.Position.X, M._waterY + 3, hp.Position.Z)
+                    end
+                end
+            elseif M._platform then
+                M._platform:Destroy(); M._platform = nil
+            end
+        end)
+    end
+
+    Core.onCleanup(function()
+        dropConn("_espConn"); dropConn("_noclipConn"); dropConn("_statConn"); dropConn("_waterConn")
+    end)
+    M._syncEspConn(); M._syncNoclipConn(); M._syncStatConn(); M._syncWaterConn()
 
     Core.register("player", M)
     return M

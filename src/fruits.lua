@@ -193,46 +193,70 @@ function M.groundFruits()
     return t
 end
 
+local function clearConns(list)
+    if not list then return end
+    for i = 1, #list do pcall(function() list[i]:Disconnect() end) end
+end
+local function attachFruitEsp(f)
+    if M._fruitEspMap[f] then return end
+    local part = fruitPart(f)
+    if not part then return end
+    local hl = Instance.new("Highlight")
+    hl.FillColor = Color3.fromRGB(120, 220, 255)
+    hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+    hl.Adornee = part; hl.Parent = part
+    local bb = Instance.new("BillboardGui")
+    bb.Size = UDim2.fromOffset(150, 20); bb.StudsOffset = Vector3.new(0, 2.5, 0)
+    bb.AlwaysOnTop = true; bb.Adornee = part; bb.Parent = part
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1; lbl.Size = UDim2.fromScale(1, 1)
+    lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 13
+    lbl.TextColor3 = Color3.fromRGB(120, 220, 255); lbl.TextStrokeTransparency = 0.4
+    lbl.Parent = bb
+    M._fruitEspMap[f] = { hl = hl, bb = bb, lbl = lbl, part = part, lastDist = -1 }
+end
+local function removeFruitEsp(f)
+    local e = M._fruitEspMap[f]
+    if not e then return end
+    pcall(function() e.hl:Destroy(); e.bb:Destroy() end)
+    M._fruitEspMap[f] = nil
+end
+
 function M.setFruitESP(on)
     M._fruitEsp = on
     M._fruitEspGen = (M._fruitEspGen or 0) + 1
+    clearConns(M._fruitEspConns); M._fruitEspConns = nil
     if not on then
         for _, e in pairs(M._fruitEspMap) do pcall(function() e.hl:Destroy(); e.bb:Destroy() end) end
         M._fruitEspMap = {}
         return
     end
     if not M._core then return end
+    -- Event-driven tracking avoids GetChildren() + table churn every 0.5s.
+    for _, f in ipairs(M.groundFruits()) do attachFruitEsp(f) end
+    M._fruitEspConns = {
+        workspace.ChildAdded:Connect(function(c)
+            if M._fruitEsp and c:IsA("Tool") and (c:GetAttribute("OriginalName") or c.Name:find("-")) then
+                task.defer(function() if M._fruitEsp and c.Parent then attachFruitEsp(c) end end)
+            end
+        end),
+        workspace.ChildRemoved:Connect(removeFruitEsp),
+    }
     local gen = M._fruitEspGen
     M._core.spawn(function()
         while M._fruitEsp and M._fruitEspGen == gen do
-            local live, h = {}, hrp()
-            for _, f in ipairs(M.groundFruits()) do
-                local part = fruitPart(f)
-                if part then
-                    live[f] = true
-                    local e = M._fruitEspMap[f]
-                    if not e then
-                        local hl = Instance.new("Highlight")
-                        hl.FillColor = Color3.fromRGB(120, 220, 255)
-                        hl.OutlineColor = Color3.fromRGB(255, 255, 255)
-                        hl.Adornee = part; hl.Parent = part
-                        local bb = Instance.new("BillboardGui")
-                        bb.Size = UDim2.fromOffset(150, 20); bb.StudsOffset = Vector3.new(0, 2.5, 0)
-                        bb.AlwaysOnTop = true; bb.Adornee = part; bb.Parent = part
-                        local lbl = Instance.new("TextLabel")
-                        lbl.BackgroundTransparency = 1; lbl.Size = UDim2.fromScale(1, 1)
-                        lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 13
-                        lbl.TextColor3 = Color3.fromRGB(120, 220, 255); lbl.TextStrokeTransparency = 0.4
-                        lbl.Parent = bb
-                        e = { hl = hl, bb = bb, lbl = lbl, part = part }
-                        M._fruitEspMap[f] = e
-                    end
-                    local d = h and math.floor((part.Position - h.Position).Magnitude) or 0
-                    e.lbl.Text = ("%s  %dm"):format(f.Name, d)
-                end
-            end
+            local h = hrp()
+            local myPos = h and h.Position
             for f, e in pairs(M._fruitEspMap) do
-                if not live[f] then pcall(function() e.hl:Destroy(); e.bb:Destroy() end); M._fruitEspMap[f] = nil end
+                if not (f.Parent and e.part and e.part.Parent) then
+                    removeFruitEsp(f)
+                else
+                    local d = myPos and math.floor((e.part.Position - myPos).Magnitude) or 0
+                    if e.lastDist ~= d then
+                        e.lastDist = d
+                        e.lbl.Text = ("%s  %dm"):format(f.Name, d)
+                    end
+                end
             end
             task.wait(0.5)
         end
@@ -280,25 +304,67 @@ function M.setCollect(on)
     end
 end
 
-M._chestCache, M._chestCacheAt = nil, 0
+M._chestCache, M._chestCacheAt, M._chestByModel = nil, 0, {}
+local function isChestModel(d)
+    return d:IsA("Model") and (d.Name:match("^Chest%d*$") or d.Name == "SilverChest")
+end
+local function addChest(d)
+    if not M._chestCache or not d:IsA("Model") or M._chestByModel[d] or not isChestModel(d) then return end
+    task.defer(function()
+        if not (M._chestCache and d.Parent) or M._chestByModel[d] then return end
+        local ok, piv = pcall(function() return d:GetPivot().Position end)
+        if ok then
+            local entry = { model = d, pos = piv }
+            M._chestByModel[d] = entry
+            M._chestCache[#M._chestCache + 1] = entry
+        end
+    end)
+end
+local function removeChest(d)
+    local entry = M._chestByModel[d]
+    if not entry or not M._chestCache then return end
+    M._chestByModel[d] = nil
+    for i = #M._chestCache, 1, -1 do
+        if M._chestCache[i] == entry then table.remove(M._chestCache, i); break end
+    end
+end
+local function syncChestWatch()
+    if not (M._chestOn or M._chestEspOn) then
+        clearConns(M._chestConns); M._chestConns = nil
+        return
+    end
+    if M._chestConns then return end
+    M._chestConns = {
+        workspace.DescendantAdded:Connect(addChest),
+        workspace.DescendantRemoving:Connect(removeChest),
+    }
+end
 function M.chests(forceRefresh)
     local now = os.clock()
-    if not forceRefresh and M._chestCache and (now - M._chestCacheAt) < 10 then
-        local live = {}
-        for _, ch in ipairs(M._chestCache) do
-            if ch.model.Parent then live[#live + 1] = ch end
+    if not forceRefresh and M._chestCache then
+        -- Prune destroyed entries in-place instead of allocating a new table on every call.
+        for i = #M._chestCache, 1, -1 do
+            local ch = M._chestCache[i]
+            if not ch.model.Parent then
+                M._chestByModel[ch.model] = nil
+                table.remove(M._chestCache, i)
+            end
         end
-        M._chestCache = live
-        return live
+        return M._chestCache
     end
-    local t = {}
+    local t, by = {}, {}
     for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("Model") and (d.Name:match("^Chest%d*$") or d.Name == "SilverChest") then
+        if isChestModel(d) then
             local ok, piv = pcall(function() return d:GetPivot().Position end)
-            if ok then t[#t + 1] = { model = d, pos = piv } end
+            if ok then
+                local entry = { model = d, pos = piv }
+                by[d] = entry
+                t[#t + 1] = entry
+            end
         end
     end
-    M._chestCache, M._chestCacheAt = t, now
+    M._chestCache, M._chestByModel, M._chestCacheAt = t, by, now
+    syncChestWatch()
     return t
 end
 
@@ -308,6 +374,7 @@ function M.setChestFarm(on)
     M._chestOn = on
     M._chestGen = (M._chestGen or 0) + 1
     M._collected = setmetatable({}, { __mode = "k" })
+    syncChestWatch()
     if not (on and M._core) then return end
     local gen = M._chestGen
     M._core.spawn(function()
@@ -325,7 +392,6 @@ function M.setChestFarm(on)
                 if not best then
                     if M._ui then M._ui.notify("No chest to collect") end
                     M._collected = setmetatable({}, { __mode = "k" })
-                    M._chestCacheAt = 0
                     task.wait(3)
                 else
                     local speed = (tp.config and tp.config.speed) or 200
@@ -342,6 +408,7 @@ end
 
 function M.setChestESP(on)
     M._chestEspOn = on
+    syncChestWatch()
     if not on then
         if M._core then M._core.cancelTask("fruits.chestEsp") end
         for _, hl in pairs(M._chestEsp) do pcall(function() hl:Destroy() end) end
@@ -371,12 +438,17 @@ function M.setChestESP(on)
 end
 
 function M.stop()
-    M._fruitEsp, M._collect, M._snipe, M._store, M._random, M._chestOn = false, false, false, false, false, false
+    M._fruitEsp, M._collect, M._snipe, M._store, M._random, M._chestOn, M._chestEspOn = false, false, false, false, false, false, false
     M.setFruitESP(false); M.setChestESP(false)
+    clearConns(M._chestConns); M._chestConns = nil
 end
 
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
+    Core.onCleanup(function()
+        clearConns(M._fruitEspConns); M._fruitEspConns = nil
+        clearConns(M._chestConns); M._chestConns = nil
+    end)
 
     local fp = UI.page("Fruits")
     UI.section(fp, "WORLD FRUITS")

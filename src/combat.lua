@@ -180,14 +180,29 @@ function M.setupHitId()
 end
 
 function M.nearest(range)
-    local hrp, folder = M.hrp(), workspace:FindFirstChild("Enemies")
-    if not hrp or not folder then return end
+    local hrp = M.hrp()
+    if not hrp then return end
     local best, bestD
+    local myPos = hrp.Position
+    if M._core and M._core.getEnemies then
+        local entries = M._core.getEnemies()
+        for i = 1, #entries do
+            local entry = entries[i]
+            local hum, part = M._core.enemyParts(entry)
+            if hum and hum.Health > 0 and part then
+                local d = (part.Position - myPos).Magnitude
+                if d <= range and (not bestD or d < bestD) then best, bestD = entry.model, d end
+            end
+        end
+        return best
+    end
+    local folder = workspace:FindFirstChild("Enemies")
+    if not folder then return end
     for _, e in ipairs(folder:GetChildren()) do
         local hum = e:FindFirstChildOfClass("Humanoid")
         local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
         if hum and hum.Health > 0 and part then
-            local d = (part.Position - hrp.Position).Magnitude
+            local d = (part.Position - myPos).Magnitude
             if d <= range and (not bestD or d < bestD) then best, bestD = e, d end
         end
     end
@@ -196,21 +211,43 @@ end
 
 local _lastAnyScan = 0
 function M.nearestAny(range)
-    local hit = M.nearest(range or 1e9)
+    range = range or 1e9
+    local hit = M.nearest(range)
     if hit then return hit end
-    local now = os.clock()
-    if now - _lastAnyScan < 1.5 then return end
-    _lastAnyScan = now
     local h = M.hrp(); if not h then return end
+    local myPos = h.Position
     local best, bestD
+    -- Fast spatial query first to avoid scanning the full workspace tree in normal combat.
+    local ok, parts = pcall(function() return workspace:GetPartBoundsInRadius(myPos, math.min(range, 600)) end)
+    if ok and type(parts) == "table" then
+        local seen = {}
+        for i = 1, #parts do
+            local model = parts[i]:FindFirstAncestorOfClass("Model")
+            if model and not seen[model] and model ~= LP.Character and not Players:GetPlayerFromCharacter(model) then
+                seen[model] = true
+                local hum = model:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0 then
+                    local part = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+                    if part then
+                        local dd = (part.Position - myPos).Magnitude
+                        if dd <= range and (not bestD or dd < bestD) then best, bestD = model, dd end
+                    end
+                end
+            end
+        end
+        if best or range <= 600 then return best end
+    end
+    local now = os.clock()
+    if now - _lastAnyScan < 2 then return end
+    _lastAnyScan = now
     for _, d in ipairs(workspace:GetDescendants()) do
         if d:IsA("Humanoid") and d.Health > 0 then
             local model = d.Parent
             if model and model ~= LP.Character and not Players:GetPlayerFromCharacter(model) then
                 local part = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
                 if part then
-                    local dd = (part.Position - h.Position).Magnitude
-                    if dd <= (range or 1e9) and (not bestD or dd < bestD) then best, bestD = model, dd end
+                    local dd = (part.Position - myPos).Magnitude
+                    if dd <= range and (not bestD or dd < bestD) then best, bestD = model, dd end
                 end
             end
         end
@@ -328,14 +365,29 @@ function M.setAura(on)
     if not M._core then return end
     if M._aura then
         M._core.schedule("combat.aura", effDelay, function()
-            local h, folder = M.hrp(), workspace:FindFirstChild("Enemies")
-            if h and folder then
+            local h = M.hrp()
+            if h then
+                local myPos = h.Position
                 local list = {}
-                for _, e in ipairs(folder:GetChildren()) do
-                    local hum = e:FindFirstChildOfClass("Humanoid")
-                    local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
-                    if hum and hum.Health > 0 and part and (part.Position - h.Position).Magnitude <= M.config.auraRange then
-                        if not M.config.losCheck or losClear(h.Position, part, e) then list[#list + 1] = e end
+                local entries = M._core.getEnemies and M._core.getEnemies()
+                if entries then
+                    for i = 1, #entries do
+                        local entry = entries[i]
+                        local hum, part = M._core.enemyParts(entry)
+                        if hum and hum.Health > 0 and part and (part.Position - myPos).Magnitude <= M.config.auraRange then
+                            if not M.config.losCheck or losClear(myPos, part, entry.model) then list[#list + 1] = entry.model end
+                        end
+                    end
+                else
+                    local folder = workspace:FindFirstChild("Enemies")
+                    if folder then
+                        for _, e in ipairs(folder:GetChildren()) do
+                            local hum = e:FindFirstChildOfClass("Humanoid")
+                            local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                            if hum and hum.Health > 0 and part and (part.Position - myPos).Magnitude <= M.config.auraRange then
+                                if not M.config.losCheck or losClear(myPos, part, e) then list[#list + 1] = e end
+                            end
+                        end
                     end
                 end
                 M.attackMany(list)
@@ -510,35 +562,55 @@ function M.stop()
     if genv.__BF_CAPTURE_STATE and genv.__BF_CAPTURE_STATE.mod == M then
         genv.__BF_CAPTURE_STATE.active = false
     end
+    if M._camConn then pcall(function() M._camConn:Disconnect() end); M._camConn = nil end
     local cam = workspace.CurrentCamera
     local myHum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
     if cam and myHum then cam.CameraSubject = myHum end
+    M._wasSpectate = false
 end
 
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
     M.installCapture()
 
-    Core.track(RunService.RenderStepped:Connect(function()
-        local cam = workspace.CurrentCamera
-        if not cam then return end
-        if M.config.aim then
-            local ch = M.nearestPlayer()
-            local ph = ch and ch:FindFirstChild("HumanoidRootPart")
-            if ph then
-                cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, ph.Position), M.config.aimSmooth)
+    local function syncCamConn()
+        if not (M.config.aim or M.config.spectate) then
+            if M._camConn then pcall(function() M._camConn:Disconnect() end); M._camConn = nil end
+            if M._wasSpectate then
+                local cam = workspace.CurrentCamera
+                local myHum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+                if cam and myHum then cam.CameraSubject = myHum end
+                M._wasSpectate = false
             end
+            return
         end
-        if M.config.spectate then
-            local ch = M.nearestPlayer()
-            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-            if hum then cam.CameraSubject = hum; M._wasSpectate = true end
-        elseif M._wasSpectate then
-            local myHum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
-            if myHum then cam.CameraSubject = myHum end
-            M._wasSpectate = false
-        end
-    end))
+        if M._camConn then return end
+        M._camConn = RunService.RenderStepped:Connect(function()
+            local cam = workspace.CurrentCamera
+            if not cam then return end
+            if M.config.aim then
+                local ch = M.nearestPlayer()
+                local ph = ch and ch:FindFirstChild("HumanoidRootPart")
+                if ph then
+                    cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, ph.Position), M.config.aimSmooth)
+                end
+            end
+            if M.config.spectate then
+                local ch = M.nearestPlayer()
+                local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                if hum then cam.CameraSubject = hum; M._wasSpectate = true end
+            elseif M._wasSpectate then
+                local myHum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+                if myHum then cam.CameraSubject = myHum end
+                M._wasSpectate = false
+            end
+        end)
+    end
+    M._syncCamConn = syncCamConn
+    Core.onCleanup(function()
+        if M._camConn then pcall(function() M._camConn:Disconnect() end); M._camConn = nil end
+    end)
+    syncCamConn()
 
     local page = UI.page("Combat")
     UI.section(page, "ATTACK & SPEED")
@@ -573,11 +645,11 @@ function M.init(Core, UI)
     UI.toggle(pvp, "Auto attack players", "Attack nearby players", false, function(s) M.setPlayerAuto(s) end)
     UI.slider(pvp, "Player range", "Player detection radius", 10, 200, M.config.playerRange, function(v) M.config.playerRange = v end)
     UI.toggle(pvp, "Attack players while farming", "Hit nearby players during auto-farm too", M.config.targetPlayers, function(s) M.config.targetPlayers = s end)
-    UI.toggle(pvp, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s end)
+    UI.toggle(pvp, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s; if M._syncCamConn then M._syncCamConn() end end)
     UI.slider(pvp, "Smoothness", "Lower = smoother", 3, 100, math.floor(M.config.aimSmooth * 100), function(v) M.config.aimSmooth = v / 100 end)
     UI.toggle(pvp, "Follow nearest", "Teleport onto the nearest player", false, function(s) M.setFollow(s) end)
     UI.toggle(pvp, "1v1 (attack target)", "Attack the followed player", false, function(s) M.config.attack1v1 = s end)
-    UI.toggle(pvp, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s end)
+    UI.toggle(pvp, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s; if M._syncCamConn then M._syncCamConn() end end)
     UI.button(pvp, "Show captured hit id", "hitId from your last real M1", function()
         UI.notify(M.lastHitId and ("hitId: " .. tostring(M.lastHitId)) or "No hitId yet — do one real M1")
     end)

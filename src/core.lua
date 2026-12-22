@@ -110,6 +110,119 @@ function Core.register(name, mod)
 end
 
 local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+
+-- Shared character BasePart cache (replaces duplicate CharacterAdded/Descendant listeners across modules).
+Core._charParts = {}
+Core._charPartsInit = false
+local _charConns = {}
+local function clearCharWatch()
+    for i = 1, #_charConns do pcall(function() _charConns[i]:Disconnect() end) end
+    _charConns = {}
+end
+local function bindChar(ch)
+    clearCharWatch()
+    local parts = {}
+    Core._charParts = parts
+    if not ch then return end
+    for _, d in ipairs(ch:GetDescendants()) do
+        if d:IsA("BasePart") then parts[#parts + 1] = d end
+    end
+    _charConns[#_charConns + 1] = ch.DescendantAdded:Connect(function(d)
+        if d:IsA("BasePart") then parts[#parts + 1] = d end
+    end)
+    _charConns[#_charConns + 1] = ch.DescendantRemoving:Connect(function(d)
+        for i = #parts, 1, -1 do
+            if parts[i] == d then table.remove(parts, i); break end
+        end
+    end)
+end
+function Core.getCharParts()
+    if not Core._charPartsInit then
+        Core._charPartsInit = true
+        local lp = Players.LocalPlayer
+        if lp then
+            bindChar(lp.Character)
+            Core.track(lp.CharacterAdded:Connect(bindChar))
+            Core.onCleanup(clearCharWatch)
+        end
+    end
+    return Core._charParts
+end
+
+-- Shared event-driven Enemies cache (avoids repeated GetChildren/FindFirstChild/lower() in hot loops).
+Core._enemies = {}
+Core._enemiesByModel = {}
+Core._enemiesInit = false
+local _enemyFolder
+local _enemyConns = {}
+local function clearEnemyWatch()
+    for i = 1, #_enemyConns do pcall(function() _enemyConns[i]:Disconnect() end) end
+    _enemyConns = {}
+end
+local function addEnemy(e)
+    if not e or Core._enemiesByModel[e] then return end
+    local entry = {
+        model = e,
+        nameLower = e.Name:lower(),
+        hum = e:FindFirstChildOfClass("Humanoid"),
+        hrp = e:FindFirstChild("HumanoidRootPart") or (e:IsA("Model") and e.PrimaryPart or nil),
+    }
+    Core._enemiesByModel[e] = entry
+    Core._enemies[#Core._enemies + 1] = entry
+end
+local function removeEnemy(e)
+    local entry = Core._enemiesByModel[e]
+    if not entry then return end
+    Core._enemiesByModel[e] = nil
+    local list = Core._enemies
+    for i = #list, 1, -1 do
+        if list[i] == entry then table.remove(list, i); break end
+    end
+end
+local function bindEnemyFolder(folder)
+    clearEnemyWatch()
+    _enemyFolder = folder
+    Core._enemies = {}
+    Core._enemiesByModel = {}
+    if not folder then return end
+    for _, e in ipairs(folder:GetChildren()) do addEnemy(e) end
+    _enemyConns[#_enemyConns + 1] = folder.ChildAdded:Connect(addEnemy)
+    _enemyConns[#_enemyConns + 1] = folder.ChildRemoved:Connect(removeEnemy)
+end
+function Core.getEnemies()
+    if not Core._enemiesInit then
+        Core._enemiesInit = true
+        bindEnemyFolder(workspace:FindFirstChild("Enemies"))
+        Core.track(workspace.ChildAdded:Connect(function(c)
+            if c.Name == "Enemies" then bindEnemyFolder(c) end
+        end))
+        Core.track(workspace.ChildRemoved:Connect(function(c)
+            if c == _enemyFolder then bindEnemyFolder(nil) end
+        end))
+        Core.onCleanup(clearEnemyWatch)
+    elseif not (_enemyFolder and _enemyFolder.Parent) then
+        local f = workspace:FindFirstChild("Enemies")
+        if f then bindEnemyFolder(f) end
+    end
+    return Core._enemies
+end
+function Core.enemyParts(entry)
+    local m = entry.model
+    if not (m and m.Parent) then return nil, nil end
+    local hum = entry.hum
+    if not (hum and hum.Parent) then
+        hum = m:FindFirstChildOfClass("Humanoid")
+        entry.hum = hum
+    end
+    local hrp = entry.hrp
+    if not (hrp and hrp.Parent) then
+        hrp = m:FindFirstChild("HumanoidRootPart") or (m:IsA("Model") and m.PrimaryPart or nil)
+        entry.hrp = hrp
+    end
+    return hum, hrp
+end
+
 local CONFIG_FILE = "BF_config.json"
 function Core.gatherConfig()
     local t = {}
@@ -201,6 +314,8 @@ function Core.unload()
     for th in pairs(Core._threadSet) do if cancel then pcall(cancel, th) end end
     for _, th in ipairs(Core._threads) do if cancel then pcall(cancel, th) end end
     Core._conns, Core._threads, Core._threadSet, Core._cleanups, Core.modules = {}, {}, {}, {}, {}
+    Core._charParts, Core._charPartsInit = {}, false
+    Core._enemies, Core._enemiesByModel, Core._enemiesInit, _enemyFolder = {}, {}, false, nil
     Core.info("unloaded")
 end
 

@@ -85,13 +85,34 @@ local function equipChip()
     end
     return chipEquipped()
 end
+local function nearbyParts(pos, radius)
+    local ok, parts = pcall(function()
+        return workspace:GetPartBoundsInRadius(pos, radius)
+    end)
+    if ok and type(parts) == "table" then return parts end
+    return nil
+end
 local function firePromptsNear(pos, radius)
-    local n = 0
+    radius = radius or 30
+    local n, seen = 0, {}
+    local parts = nearbyParts(pos, radius)
+    if parts then
+        for i = 1, #parts do
+            local part = parts[i]
+            for _, d in ipairs(part:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and not seen[d] then
+                    seen[d] = true
+                    pcall(fireprompt, d); n = n + 1
+                end
+            end
+        end
+        return n
+    end
     for _, d in ipairs(workspace:GetDescendants()) do
         if d:IsA("ProximityPrompt") then
             local part = d.Parent
             local pp = part and part:IsA("BasePart") and part.Position
-            if pp and (pp - pos).Magnitude <= (radius or 30) then pcall(fireprompt, d); n = n + 1 end
+            if pp and (pp - pos).Magnitude <= radius then pcall(fireprompt, d); n = n + 1 end
         end
     end
     return n
@@ -109,11 +130,25 @@ local function triggerAround(pos, radius)
     end
     if not list then
         list = {}
-        for _, d in ipairs(workspace:GetDescendants()) do
-            if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("TouchTransmitter") then
-                local part = d:FindFirstAncestorWhichIsA("BasePart") or (d.Parent and d.Parent:IsA("BasePart") and d.Parent)
-                if part and (part.Position - pos).Magnitude <= radius then
-                    list[#list + 1] = { d = d, part = part }
+        local seen = {}
+        local parts = nearbyParts(pos, radius)
+        if parts then
+            for i = 1, #parts do
+                local part = parts[i]
+                for _, d in ipairs(part:GetDescendants()) do
+                    if not seen[d] and (d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("TouchTransmitter")) then
+                        seen[d] = true
+                        list[#list + 1] = { d = d, part = part }
+                    end
+                end
+            end
+        else
+            for _, d in ipairs(workspace:GetDescendants()) do
+                if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("TouchTransmitter") then
+                    local part = d:FindFirstAncestorWhichIsA("BasePart") or (d.Parent and d.Parent:IsA("BasePart") and d.Parent)
+                    if part and (part.Position - pos).Magnitude <= radius then
+                        list[#list + 1] = { d = d, part = part }
+                    end
                 end
             end
         end

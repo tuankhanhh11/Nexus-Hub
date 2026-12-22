@@ -3,7 +3,6 @@
 local genv = (getgenv and getgenv()) or _G
 
 genv.__BF_CORE = (function()
--- Core: config, in-memory logs, and lifecycle (connections/threads/modules) cleaned up on unload.
 local Core = {}
 Core.config = {}
 Core.logs = {}
@@ -80,7 +79,6 @@ function Core.spawn(fn, ...)
     return th
 end
 
--- Keyed scheduler: guarantees at most one loop per key, catches errors, and prevents catch-up bursts.
 function Core.cancelTask(key)
     local entry = Core._tasks[key]
     if entry then
@@ -115,6 +113,117 @@ function Core.register(name, mod)
 end
 
 local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+
+Core._charParts = {}
+Core._charPartsInit = false
+local _charConns = {}
+local function clearCharWatch()
+    for i = 1, #_charConns do pcall(function() _charConns[i]:Disconnect() end) end
+    _charConns = {}
+end
+local function bindChar(ch)
+    clearCharWatch()
+    local parts = {}
+    Core._charParts = parts
+    if not ch then return end
+    for _, d in ipairs(ch:GetDescendants()) do
+        if d:IsA("BasePart") then parts[#parts + 1] = d end
+    end
+    _charConns[#_charConns + 1] = ch.DescendantAdded:Connect(function(d)
+        if d:IsA("BasePart") then parts[#parts + 1] = d end
+    end)
+    _charConns[#_charConns + 1] = ch.DescendantRemoving:Connect(function(d)
+        for i = #parts, 1, -1 do
+            if parts[i] == d then table.remove(parts, i); break end
+        end
+    end)
+end
+function Core.getCharParts()
+    if not Core._charPartsInit then
+        Core._charPartsInit = true
+        local lp = Players.LocalPlayer
+        if lp then
+            bindChar(lp.Character)
+            Core.track(lp.CharacterAdded:Connect(bindChar))
+            Core.onCleanup(clearCharWatch)
+        end
+    end
+    return Core._charParts
+end
+
+Core._enemies = {}
+Core._enemiesByModel = {}
+Core._enemiesInit = false
+local _enemyFolder
+local _enemyConns = {}
+local function clearEnemyWatch()
+    for i = 1, #_enemyConns do pcall(function() _enemyConns[i]:Disconnect() end) end
+    _enemyConns = {}
+end
+local function addEnemy(e)
+    if not e or Core._enemiesByModel[e] then return end
+    local entry = {
+        model = e,
+        nameLower = e.Name:lower(),
+        hum = e:FindFirstChildOfClass("Humanoid"),
+        hrp = e:FindFirstChild("HumanoidRootPart") or (e:IsA("Model") and e.PrimaryPart or nil),
+    }
+    Core._enemiesByModel[e] = entry
+    Core._enemies[#Core._enemies + 1] = entry
+end
+local function removeEnemy(e)
+    local entry = Core._enemiesByModel[e]
+    if not entry then return end
+    Core._enemiesByModel[e] = nil
+    local list = Core._enemies
+    for i = #list, 1, -1 do
+        if list[i] == entry then table.remove(list, i); break end
+    end
+end
+local function bindEnemyFolder(folder)
+    clearEnemyWatch()
+    _enemyFolder = folder
+    Core._enemies = {}
+    Core._enemiesByModel = {}
+    if not folder then return end
+    for _, e in ipairs(folder:GetChildren()) do addEnemy(e) end
+    _enemyConns[#_enemyConns + 1] = folder.ChildAdded:Connect(addEnemy)
+    _enemyConns[#_enemyConns + 1] = folder.ChildRemoved:Connect(removeEnemy)
+end
+function Core.getEnemies()
+    if not Core._enemiesInit then
+        Core._enemiesInit = true
+        bindEnemyFolder(workspace:FindFirstChild("Enemies"))
+        Core.track(workspace.ChildAdded:Connect(function(c)
+            if c.Name == "Enemies" then bindEnemyFolder(c) end
+        end))
+        Core.track(workspace.ChildRemoved:Connect(function(c)
+            if c == _enemyFolder then bindEnemyFolder(nil) end
+        end))
+        Core.onCleanup(clearEnemyWatch)
+    elseif not (_enemyFolder and _enemyFolder.Parent) then
+        local f = workspace:FindFirstChild("Enemies")
+        if f then bindEnemyFolder(f) end
+    end
+    return Core._enemies
+end
+function Core.enemyParts(entry)
+    local m = entry.model
+    if not (m and m.Parent) then return nil, nil end
+    local hum = entry.hum
+    if not (hum and hum.Parent) then
+        hum = m:FindFirstChildOfClass("Humanoid")
+        entry.hum = hum
+    end
+    local hrp = entry.hrp
+    if not (hrp and hrp.Parent) then
+        hrp = m:FindFirstChild("HumanoidRootPart") or (m:IsA("Model") and m.PrimaryPart or nil)
+        entry.hrp = hrp
+    end
+    return hum, hrp
+end
+
 local CONFIG_FILE = "BF_config.json"
 function Core.gatherConfig()
     local t = {}
@@ -206,6 +315,8 @@ function Core.unload()
     for th in pairs(Core._threadSet) do if cancel then pcall(cancel, th) end end
     for _, th in ipairs(Core._threads) do if cancel then pcall(cancel, th) end end
     Core._conns, Core._threads, Core._threadSet, Core._cleanups, Core.modules = {}, {}, {}, {}, {}
+    Core._charParts, Core._charPartsInit = {}, false
+    Core._enemies, Core._enemiesByModel, Core._enemiesInit, _enemyFolder = {}, {}, false, nil
     Core.info("unloaded")
 end
 
@@ -232,14 +343,13 @@ return Core
 end)()
 
 genv.__BF_UI = (function()
--- UI: Matte Charcoal & Crimson "Nexus Hub" shell (sidebar + search + vector icons + diagonal header stripes),
--- inset-safe floating toggle (zero drag jump), segmented controls, hero actions, and swipe-safe gestures.
 local UIS = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
 local TweenService = game:GetService("TweenService")
 
 local UI = {}
-UI.LOGO_ASSET = "" -- Paste your custom logo asset ID (e.g. "rbxassetid://123456789") here
+UI.LOGO_ASSET = "rbxassetid://98912906638251" -- Main HUD logo (Image ID)
+UI.TOGGLE_LOGO_ASSET = "rbxassetid://71832892773498" -- Floating toggle button logo (Image ID)
 UI.tabs = {}
 UI._tabOrder = {}
 UI._current = nil
@@ -265,7 +375,6 @@ local SLIDER_SLOP = 6
 local TI_FAST = TweenInfo.new(0.11, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 local TI_SWITCH = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 
--- Matte Charcoal & Crimson palette matching reference design
 local C = {
     bg          = Color3.fromRGB(15, 15, 19),     -- deep matte charcoal window
     head        = Color3.fromRGB(17, 17, 22),     -- top header bar
@@ -348,32 +457,33 @@ local function stroke(o, color, thickness, transparency)
     }, o)
 end
 
--- Brand mark: uses UI.LOGO_ASSET when provided, else a clean stylized "N" fallback
-local function buildLogoMark(parent, size, pos, color)
-    if UI.LOGO_ASSET and UI.LOGO_ASSET ~= "" then
+local function buildLogoMark(parent, size, pos, color, assetId, zIndex, cornerRadius)
+    local z = zIndex or 5
+    if assetId and assetId ~= "" then
         local img = new("ImageLabel", {
-            Image = UI.LOGO_ASSET, ImageColor3 = Color3.new(1, 1, 1),
+            Image = assetId, ImageColor3 = Color3.new(1, 1, 1),
             ScaleType = Enum.ScaleType.Fit, BackgroundTransparency = 1,
-            Size = UDim2.fromOffset(size, size), Position = pos, ZIndex = 5,
+            Size = UDim2.fromOffset(size, size), Position = pos, ZIndex = z,
         }, parent)
+        if cornerRadius and cornerRadius > 0 then corner(img, cornerRadius) end
         return { { obj = img, prop = "ImageColor3", isLogo = true } }
     end
     local wrap = new("Frame", {
         Size = UDim2.fromOffset(size, size), Position = pos,
-        BackgroundTransparency = 1, ZIndex = 5,
+        BackgroundTransparency = 1, ZIndex = z,
     }, parent)
     local t = math.max(2, math.floor(size * 0.22))
     local left = new("Frame", {
         Size = UDim2.fromOffset(t, size - 2), Position = UDim2.fromOffset(2, 1),
-        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 14, ZIndex = 5,
+        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 14, ZIndex = z,
     }, wrap); corner(left, 2)
     local diag = new("Frame", {
         Size = UDim2.fromOffset(t, size), Position = UDim2.fromOffset(math.floor((size - t) * 0.5), 0),
-        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = -26, ZIndex = 5,
+        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = -26, ZIndex = z,
     }, wrap); corner(diag, 2)
     local right = new("Frame", {
         Size = UDim2.fromOffset(t, size - 2), Position = UDim2.fromOffset(size - t - 2, 1),
-        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 14, ZIndex = 5,
+        BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 14, ZIndex = z,
     }, wrap); corner(right, 2)
     return {
         { obj = left, prop = "BackgroundColor3" },
@@ -382,7 +492,6 @@ local function buildLogoMark(parent, size, pos, color)
     }
 end
 
--- Crisp pure-primitive icons for sidebar tabs (no external image or inconsistent Unicode glyphs)
 local function buildTabIcon(parent, name, color)
     local box = new("Frame", {
         Size = UDim2.fromOffset(18, 18), Position = UDim2.new(0, 11, 0.5, -9),
@@ -421,7 +530,6 @@ local function buildTabIcon(parent, name, color)
         local tip = new("Frame", { Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(5, 8), BackgroundTransparency = 1, Rotation = 45 }, box)
         corner(tip, 2); addStroke(stroke(tip, color, 1.3, 0))
     elseif n == "fruits" then
-        -- Isometric cube silhouette (outer hexagon-like rotated square + 3 inner crease lines)
         local outer = new("Frame", { Size = UDim2.fromOffset(12, 12), Position = UDim2.fromOffset(3, 3), BackgroundTransparency = 1, Rotation = 45 }, box)
         corner(outer, 2); addStroke(stroke(outer, color, 1.4, 0))
         local midV = new("Frame", { Size = UDim2.fromOffset(1.5, 7), Position = UDim2.fromOffset(8, 9), BackgroundColor3 = color, BorderSizePixel = 0 }, box)
@@ -444,14 +552,12 @@ local function buildTabIcon(parent, name, color)
         local pupil = new("Frame", { Size = UDim2.fromOffset(4, 4), Position = UDim2.fromOffset(7, 7), BackgroundColor3 = color, BorderSizePixel = 0 }, box)
         corner(pupil, 2); addBg(pupil)
     elseif n == "travel" then
-        -- Pure-primitive paper plane arrow (renders identically on Android and PC)
         local topWing = new("Frame", { Size = UDim2.fromOffset(14, 2), Position = UDim2.fromOffset(2, 6), BackgroundColor3 = color, BorderSizePixel = 0, Rotation = -20 }, box)
         local botWing = new("Frame", { Size = UDim2.fromOffset(10, 2), Position = UDim2.fromOffset(6, 10), BackgroundColor3 = color, BorderSizePixel = 0, Rotation = -62 }, box)
         local fold = new("Frame", { Size = UDim2.fromOffset(8, 2), Position = UDim2.fromOffset(2, 9), BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 18 }, box)
         corner(topWing, 1); corner(botWing, 1); corner(fold, 1)
         addBg(topWing); addBg(botWing); addBg(fold)
     elseif n == "shop" then
-        -- Complete shopping cart with angled handle + basket + 2 wheels
         local handle = new("Frame", { Size = UDim2.fromOffset(5, 2), Position = UDim2.fromOffset(0, 3), BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 18 }, box)
         local stem = new("Frame", { Size = UDim2.fromOffset(2, 8), Position = UDim2.fromOffset(4, 4), BackgroundColor3 = color, BorderSizePixel = 0, Rotation = -10 }, box)
         local basket = new("Frame", { Size = UDim2.fromOffset(11, 7), Position = UDim2.fromOffset(5, 5), BackgroundTransparency = 1 }, box)
@@ -562,7 +668,6 @@ function UI.build(Core)
     UI.gui, UI._core = gui, Core
     Core.onCleanup(function() cancelActiveGestures(); gui:Destroy() end)
 
-    -- Main Window
     local root = new("Frame", {
         Name = "Root", Visible = false, Size = UDim2.fromOffset(BASE_W, BASE_H),
         Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = Vector2.new(0.5, 0.5),
@@ -581,7 +686,6 @@ function UI.build(Core)
     local uiScale = new("UIScale", { Scale = 1 }, root)
     UI.root = root
 
-    -- Independent Floating Toggle Button (zero GuiInset jump — reads Position offsets directly!)
     local fab = new("Frame", {
         Name = "ToggleFAB", Size = UDim2.fromOffset(FAB_SIZE, FAB_SIZE),
         Position = UDim2.fromOffset(14, 74), AnchorPoint = Vector2.new(0, 0),
@@ -589,7 +693,16 @@ function UI.build(Core)
     }, gui)
     corner(fab, 13)
     local fabStroke = stroke(fab, C.border, 1.5, 0.05)
-    local fabLogo = buildLogoMark(fab, 20, UDim2.fromOffset(12, 12), C.accent)
+    local hasFabLogo = UI.TOGGLE_LOGO_ASSET and UI.TOGGLE_LOGO_ASSET ~= ""
+    local fabLogo = buildLogoMark(
+        fab,
+        hasFabLogo and 32 or 20,
+        hasFabLogo and UDim2.fromOffset(6, 6) or UDim2.fromOffset(12, 12),
+        C.accent,
+        UI.TOGGLE_LOGO_ASSET,
+        31,
+        hasFabLogo and 8 or 0
+    )
     local fabDot = new("Frame", {
         Size = UDim2.fromOffset(7, 7), Position = UDim2.new(1, -10, 0, 4),
         BackgroundColor3 = C.dim, BorderSizePixel = 0, ZIndex = 32,
@@ -674,7 +787,6 @@ function UI.build(Core)
     UI.setVisible = setMenuVisible
     setMenuVisible(false)
 
-    -- Header with rounded top corners (matches root 14px so edges never poke out) + smooth fading diagonal ribbons
     local header = new("Frame", {
         Name = "Header", Size = UDim2.new(1, 0, 0, HEAD_H),
         BackgroundColor3 = C.head, BorderSizePixel = 0, ClipsDescendants = true,
@@ -707,14 +819,21 @@ function UI.build(Core)
     addRibbon(0.58, 36, C.accentDark, Color3.fromRGB(48, 12, 18), 0.25)
     addRibbon(0.66, 6, C.accent, C.accentDark, 0.55)
 
-    -- Bottom header hairline
     new("Frame", {
         Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1),
         BackgroundColor3 = C.divider, BorderSizePixel = 0, ZIndex = 4,
     }, header)
 
-    -- Brand mark + clean "Nexus Hub" split color title
-    buildLogoMark(header, 22, UDim2.new(0, 14, 0.5, -11), C.accent)
+    local hasHudLogo = UI.LOGO_ASSET and UI.LOGO_ASSET ~= ""
+    buildLogoMark(
+        header,
+        hasHudLogo and 26 or 22,
+        hasHudLogo and UDim2.new(0, 12, 0.5, -13) or UDim2.new(0, 14, 0.5, -11),
+        C.accent,
+        UI.LOGO_ASSET,
+        5,
+        hasHudLogo and 5 or 0
+    )
     new("TextLabel", {
         Text = "Nexus", Font = Enum.Font.GothamBlack, TextSize = 16, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
@@ -726,7 +845,6 @@ function UI.build(Core)
         Size = UDim2.fromOffset(40, HEAD_H), Position = UDim2.fromOffset(96, 0), ZIndex = 4,
     }, header)
 
-    -- Status indicator placed neatly on the far right before window buttons (hidden when IDLE for a cleaner header)
     local statusDot = new("Frame", {
         Size = UDim2.fromOffset(6, 6), Position = UDim2.new(1, -172, 0.5, -3),
         BackgroundColor3 = C.emerald, BorderSizePixel = 0, ZIndex = 4, Visible = false,
@@ -740,7 +858,6 @@ function UI.build(Core)
     }, header)
     UI._statusDot, UI._statusLbl = statusDot, statusLbl
 
-    -- Window control buttons (rounded squares: minimize – & close ×)
     local function headBtn(txt, pressBg, xOff, onTap)
         local b = new("TextButton", {
             Text = txt, Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = C.text,
@@ -756,7 +873,6 @@ function UI.build(Core)
     headBtn("–", C.controlHot, -68, function() setMenuVisible(false) end)
     headBtn("×", C.roseSoft, -36, function() Core.unload() end)
 
-    -- Left Sidebar (rounded bottom-left corner matches root 14px so it never pokes past the outer frame)
     local side = new("Frame", {
         Name = "Side", Size = UDim2.new(0, SIDE_W, 1, -HEAD_H), Position = UDim2.fromOffset(0, HEAD_H),
         BackgroundColor3 = C.side, BorderSizePixel = 0,
@@ -769,7 +885,6 @@ function UI.build(Core)
         BackgroundColor3 = C.divider, BorderSizePixel = 0,
     }, side)
 
-    -- Search bar with primitive magnifying glass icon
     local searchWrap = new("Frame", {
         BackgroundColor3 = C.control, BorderSizePixel = 0,
         Size = UDim2.new(1, -20, 0, 28), Position = UDim2.fromOffset(10, 10),
@@ -805,7 +920,6 @@ function UI.build(Core)
     new("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 0), PaddingRight = UDim.new(0, 6) }, tabList)
     UI._tabList = tabList
 
-    -- Right Content Area
     local content = new("Frame", {
         Name = "Content", Size = UDim2.new(1, -SIDE_W, 1, -HEAD_H), Position = UDim2.fromOffset(SIDE_W, HEAD_H),
         BackgroundTransparency = 1, ClipsDescendants = true,
@@ -817,7 +931,6 @@ function UI.build(Core)
         UI.refreshTabs()
     end))
 
-    -- Single shared gesture dispatcher (multi-touch aware; FAB uses Position directly)
     Core.track(header.InputBegan:Connect(function(i)
         local isMouse = (i.UserInputType == Enum.UserInputType.MouseButton1)
         local isTouch = (i.UserInputType == Enum.UserInputType.Touch)
@@ -948,7 +1061,6 @@ function UI.addTab(name, desc, sea)
         Visible = seaMatches(sea, UI._currentSea),
     }, UI._tabList)
     corner(btn, 7)
-    -- Soft horizontal fade from crimson-tinted left edge into sidebar background
     new("UIGradient", {
         Transparency = NumberSequence.new({
             NumberSequenceKeypoint.new(0, 0),
@@ -957,7 +1069,6 @@ function UI.addTab(name, desc, sea)
         }),
     }, btn)
 
-    -- Left crimson active indicator bar (matching mockup)
     local bar = new("Frame", {
         Size = UDim2.fromOffset(3, 28), Position = UDim2.new(0, 0, 0.5, -14),
         BackgroundColor3 = C.accent, BorderSizePixel = 0, Visible = false,
@@ -1497,7 +1608,6 @@ function UI.statGrid(page)
     return g
 end
 
--- Stacked full-width pill row matching the reference screenshot 1:1 (label left, bold white value right)
 function UI.stat(page, label)
     local f = new("Frame", {
         BackgroundColor3 = C.card, BorderSizePixel = 0,
@@ -1603,7 +1713,6 @@ return UI
 end)()
 
 genv.__BF_TELEPORT = (function()
--- Teleport: CFrame-tween fly, island/boss lists per sea, waypoints, auto sea travel.
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
@@ -1736,10 +1845,29 @@ local function ensureFlyBV(hrp)
     return bv
 end
 
+local function disconnectStepConn()
+    if M._stepConn then pcall(function() M._stepConn:Disconnect() end); M._stepConn = nil end
+end
+local function ensureStepConn()
+    if M._stepConn then return end
+    M._stepConn = RunService.Stepped:Connect(function()
+        if not M._tween then disconnectStepConn(); return end
+        local parts = (M._core and M._core.getCharParts and M._core.getCharParts()) or M._charParts
+        for i = 1, #parts do
+            local part = parts[i]
+            if part.Parent and part.CanCollide then
+                if M._savedCollide[part] == nil then M._savedCollide[part] = true end
+                part.CanCollide = false
+            end
+        end
+    end)
+end
+
 function M.cancel()
     M._tweenTarget = nil
     if M._tweenConn then pcall(function() M._tweenConn:Disconnect() end); M._tweenConn = nil end
     if M._tween then pcall(function() M._tween:Cancel() end); M._tween = nil end
+    disconnectStepConn()
     clearFlyBV()
     restoreCollide()
 end
@@ -1755,7 +1883,6 @@ function M.go(pos)
         M.cancel()
         return
     end
-    -- Skip recreating tween if already flying to virtually the same point
     if M._tween and M._tweenTarget and (M._tweenTarget - pos).Magnitude < 4 then
         return M._tween
     end
@@ -1765,15 +1892,16 @@ function M.go(pos)
     if M._tween then pcall(function() M._tween:Cancel() end); M._tween = nil end
     ensureFlyBV(hrp)
     M._tweenTarget = pos
-    -- Preserve horizontal facing direction cleanly while moving
     local goal = CFrame.new(pos) * hrp.CFrame.Rotation
     local tw = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), { CFrame = goal })
     M._tween = tw
+    ensureStepConn()
     M._tweenConn = tw.Completed:Connect(function()
         if M._tween == tw then
             M._tween = nil
             M._tweenTarget = nil
             if M._tweenConn then M._tweenConn:Disconnect(); M._tweenConn = nil end
+            disconnectStepConn()
             clearFlyBV()
             restoreCollide()
         end
@@ -1867,45 +1995,8 @@ function M.stop() M.cancel(); M._seaOn, M._sea3On = false, false end
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
 
-    local charConns = {}
-    local function clearCharConns()
-        for i = 1, #charConns do pcall(function() charConns[i]:Disconnect() end) end
-        charConns = {}
-    end
-    local function bindCharParts(ch)
-        clearCharConns()
-        local parts = {}
-        M._charParts = parts
-        if not ch then return end
-        for _, d in ipairs(ch:GetDescendants()) do
-            if d:IsA("BasePart") then parts[#parts + 1] = d end
-        end
-        charConns[#charConns + 1] = ch.DescendantAdded:Connect(function(d)
-            if d:IsA("BasePart") then parts[#parts + 1] = d end
-        end)
-        charConns[#charConns + 1] = ch.DescendantRemoving:Connect(function(d)
-            for i = #parts, 1, -1 do
-                if parts[i] == d then table.remove(parts, i); break end
-            end
-        end)
-    end
-    bindCharParts(LP.Character)
-    Core.track(LP.CharacterAdded:Connect(bindCharParts))
-    Core.onCleanup(clearCharConns)
-
-    -- During a tween: Stepped noclip before physics step; restore original CanCollide when done.
-    -- Never Anchor the char or zero AssemblyLinearVelocity on Heartbeat (causes server desync).
-    Core.track(RunService.Stepped:Connect(function()
-        if not M._tween then return end
-        local parts = M._charParts
-        for i = 1, #parts do
-            local part = parts[i]
-            if part.Parent and part.CanCollide then
-                if M._savedCollide[part] == nil then M._savedCollide[part] = true end
-                part.CanCollide = false
-            end
-        end
-    end))
+    M._charParts = Core.getCharParts()
+    Core.onCleanup(disconnectStepConn)
 
     local page = UI.page("Travel")
 
@@ -1990,8 +2081,6 @@ return M
 end)()
 
 genv.__BF_COMBAT = (function()
--- Combat: auto-attack, kill aura, aimbot, bounty hunt.
--- Hits = RegisterAttack + RegisterHit, both need a server-validated hitId (see installCapture).
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -2075,7 +2164,6 @@ local function isFishingRod(t)
     local tip = t.ToolTip
     return (tip and (tostring(tip):find("Fishing") or tostring(tip):find("Rod"))) or t.Name:find("Rod") ~= nil
 end
--- A fishing rod hijacks the RegisterAttack hook, so hits never land: unequip it before attacking.
 local function ensureNotRod()
     local ch = LP.Character
     local eq = ch and ch:FindFirstChildOfClass("Tool")
@@ -2095,8 +2183,6 @@ local function losClear(fromPos, part, ignore)
     return workspace:Raycast(fromPos, part.Position - fromPos, _losParams) == nil
 end
 
--- Steal a valid hitId from the game's own RegisterHit call. A forged id is rejected on fresh
--- accounts, so we hook __namecall and read the real one the client sends.
 local genv = (getgenv and getgenv()) or _G
 function M.installCapture()
     if not (hookmetamethod and getnamecallmethod and checkcaller and newcclosure) then
@@ -2172,14 +2258,29 @@ function M.setupHitId()
 end
 
 function M.nearest(range)
-    local hrp, folder = M.hrp(), workspace:FindFirstChild("Enemies")
-    if not hrp or not folder then return end
+    local hrp = M.hrp()
+    if not hrp then return end
     local best, bestD
+    local myPos = hrp.Position
+    if M._core and M._core.getEnemies then
+        local entries = M._core.getEnemies()
+        for i = 1, #entries do
+            local entry = entries[i]
+            local hum, part = M._core.enemyParts(entry)
+            if hum and hum.Health > 0 and part then
+                local d = (part.Position - myPos).Magnitude
+                if d <= range and (not bestD or d < bestD) then best, bestD = entry.model, d end
+            end
+        end
+        return best
+    end
+    local folder = workspace:FindFirstChild("Enemies")
+    if not folder then return end
     for _, e in ipairs(folder:GetChildren()) do
         local hum = e:FindFirstChildOfClass("Humanoid")
         local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
         if hum and hum.Health > 0 and part then
-            local d = (part.Position - hrp.Position).Magnitude
+            local d = (part.Position - myPos).Magnitude
             if d <= range and (not bestD or d < bestD) then best, bestD = e, d end
         end
     end
@@ -2188,21 +2289,42 @@ end
 
 local _lastAnyScan = 0
 function M.nearestAny(range)
-    local hit = M.nearest(range or 1e9)
+    range = range or 1e9
+    local hit = M.nearest(range)
     if hit then return hit end
-    local now = os.clock()
-    if now - _lastAnyScan < 1.5 then return end
-    _lastAnyScan = now
     local h = M.hrp(); if not h then return end
+    local myPos = h.Position
     local best, bestD
+    local ok, parts = pcall(function() return workspace:GetPartBoundsInRadius(myPos, math.min(range, 600)) end)
+    if ok and type(parts) == "table" then
+        local seen = {}
+        for i = 1, #parts do
+            local model = parts[i]:FindFirstAncestorOfClass("Model")
+            if model and not seen[model] and model ~= LP.Character and not Players:GetPlayerFromCharacter(model) then
+                seen[model] = true
+                local hum = model:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0 then
+                    local part = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+                    if part then
+                        local dd = (part.Position - myPos).Magnitude
+                        if dd <= range and (not bestD or dd < bestD) then best, bestD = model, dd end
+                    end
+                end
+            end
+        end
+        if best or range <= 600 then return best end
+    end
+    local now = os.clock()
+    if now - _lastAnyScan < 2 then return end
+    _lastAnyScan = now
     for _, d in ipairs(workspace:GetDescendants()) do
         if d:IsA("Humanoid") and d.Health > 0 then
             local model = d.Parent
             if model and model ~= LP.Character and not Players:GetPlayerFromCharacter(model) then
                 local part = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
                 if part then
-                    local dd = (part.Position - h.Position).Magnitude
-                    if dd <= (range or 1e9) and (not bestD or dd < bestD) then best, bestD = model, dd end
+                    local dd = (part.Position - myPos).Magnitude
+                    if dd <= range and (not bestD or dd < bestD) then best, bestD = model, dd end
                 end
             end
         end
@@ -2320,14 +2442,29 @@ function M.setAura(on)
     if not M._core then return end
     if M._aura then
         M._core.schedule("combat.aura", effDelay, function()
-            local h, folder = M.hrp(), workspace:FindFirstChild("Enemies")
-            if h and folder then
+            local h = M.hrp()
+            if h then
+                local myPos = h.Position
                 local list = {}
-                for _, e in ipairs(folder:GetChildren()) do
-                    local hum = e:FindFirstChildOfClass("Humanoid")
-                    local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
-                    if hum and hum.Health > 0 and part and (part.Position - h.Position).Magnitude <= M.config.auraRange then
-                        if not M.config.losCheck or losClear(h.Position, part, e) then list[#list + 1] = e end
+                local entries = M._core.getEnemies and M._core.getEnemies()
+                if entries then
+                    for i = 1, #entries do
+                        local entry = entries[i]
+                        local hum, part = M._core.enemyParts(entry)
+                        if hum and hum.Health > 0 and part and (part.Position - myPos).Magnitude <= M.config.auraRange then
+                            if not M.config.losCheck or losClear(myPos, part, entry.model) then list[#list + 1] = entry.model end
+                        end
+                    end
+                else
+                    local folder = workspace:FindFirstChild("Enemies")
+                    if folder then
+                        for _, e in ipairs(folder:GetChildren()) do
+                            local hum = e:FindFirstChildOfClass("Humanoid")
+                            local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                            if hum and hum.Health > 0 and part and (part.Position - myPos).Magnitude <= M.config.auraRange then
+                                if not M.config.losCheck or losClear(myPos, part, e) then list[#list + 1] = e end
+                            end
+                        end
                     end
                 end
                 M.attackMany(list)
@@ -2502,35 +2639,55 @@ function M.stop()
     if genv.__BF_CAPTURE_STATE and genv.__BF_CAPTURE_STATE.mod == M then
         genv.__BF_CAPTURE_STATE.active = false
     end
+    if M._camConn then pcall(function() M._camConn:Disconnect() end); M._camConn = nil end
     local cam = workspace.CurrentCamera
     local myHum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
     if cam and myHum then cam.CameraSubject = myHum end
+    M._wasSpectate = false
 end
 
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
     M.installCapture()
 
-    Core.track(RunService.RenderStepped:Connect(function()
-        local cam = workspace.CurrentCamera
-        if not cam then return end
-        if M.config.aim then
-            local ch = M.nearestPlayer()
-            local ph = ch and ch:FindFirstChild("HumanoidRootPart")
-            if ph then
-                cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, ph.Position), M.config.aimSmooth)
+    local function syncCamConn()
+        if not (M.config.aim or M.config.spectate) then
+            if M._camConn then pcall(function() M._camConn:Disconnect() end); M._camConn = nil end
+            if M._wasSpectate then
+                local cam = workspace.CurrentCamera
+                local myHum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+                if cam and myHum then cam.CameraSubject = myHum end
+                M._wasSpectate = false
             end
+            return
         end
-        if M.config.spectate then
-            local ch = M.nearestPlayer()
-            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-            if hum then cam.CameraSubject = hum; M._wasSpectate = true end
-        elseif M._wasSpectate then
-            local myHum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
-            if myHum then cam.CameraSubject = myHum end
-            M._wasSpectate = false
-        end
-    end))
+        if M._camConn then return end
+        M._camConn = RunService.RenderStepped:Connect(function()
+            local cam = workspace.CurrentCamera
+            if not cam then return end
+            if M.config.aim then
+                local ch = M.nearestPlayer()
+                local ph = ch and ch:FindFirstChild("HumanoidRootPart")
+                if ph then
+                    cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, ph.Position), M.config.aimSmooth)
+                end
+            end
+            if M.config.spectate then
+                local ch = M.nearestPlayer()
+                local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                if hum then cam.CameraSubject = hum; M._wasSpectate = true end
+            elseif M._wasSpectate then
+                local myHum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+                if myHum then cam.CameraSubject = myHum end
+                M._wasSpectate = false
+            end
+        end)
+    end
+    M._syncCamConn = syncCamConn
+    Core.onCleanup(function()
+        if M._camConn then pcall(function() M._camConn:Disconnect() end); M._camConn = nil end
+    end)
+    syncCamConn()
 
     local page = UI.page("Combat")
     UI.section(page, "ATTACK & SPEED")
@@ -2565,11 +2722,11 @@ function M.init(Core, UI)
     UI.toggle(pvp, "Auto attack players", "Attack nearby players", false, function(s) M.setPlayerAuto(s) end)
     UI.slider(pvp, "Player range", "Player detection radius", 10, 200, M.config.playerRange, function(v) M.config.playerRange = v end)
     UI.toggle(pvp, "Attack players while farming", "Hit nearby players during auto-farm too", M.config.targetPlayers, function(s) M.config.targetPlayers = s end)
-    UI.toggle(pvp, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s end)
+    UI.toggle(pvp, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s; if M._syncCamConn then M._syncCamConn() end end)
     UI.slider(pvp, "Smoothness", "Lower = smoother", 3, 100, math.floor(M.config.aimSmooth * 100), function(v) M.config.aimSmooth = v / 100 end)
     UI.toggle(pvp, "Follow nearest", "Teleport onto the nearest player", false, function(s) M.setFollow(s) end)
     UI.toggle(pvp, "1v1 (attack target)", "Attack the followed player", false, function(s) M.config.attack1v1 = s end)
-    UI.toggle(pvp, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s end)
+    UI.toggle(pvp, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s; if M._syncCamConn then M._syncCamConn() end end)
     UI.button(pvp, "Show captured hit id", "hitId from your last real M1", function()
         UI.notify(M.lastHitId and ("hitId: " .. tostring(M.lastHitId)) or "No hitId yet — do one real M1")
     end)
@@ -2595,8 +2752,6 @@ return M
 end)()
 
 genv.__BF_FARM = (function()
--- Farm: level auto-farm. Flies to the quest mob's spawn (not just the nearest enemy) and
--- attacks through Combat. Mob/quest lists are per-sea (currentList picks by the detected sea).
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -2902,10 +3057,22 @@ function M.bestForLevel()
 end
 
 function M.aliveMobs(name)
-    local folder, list = workspace:FindFirstChild("Enemies"), {}
+    local want, list = name:lower(), {}
+    if M._core and M._core.getEnemies then
+        local entries = M._core.getEnemies()
+        for i = 1, #entries do
+            local entry = entries[i]
+            if entry.nameLower == want then
+                local hum = M._core.enemyParts(entry)
+                if hum and hum.Health > 0 then list[#list + 1] = entry.model end
+            end
+        end
+        return list
+    end
+    local folder = workspace:FindFirstChild("Enemies")
     if folder then
         for _, e in ipairs(folder:GetChildren()) do
-            if e.Name:lower() == name:lower() then
+            if e.Name:lower() == want then
                 local hum = e:FindFirstChildOfClass("Humanoid")
                 if hum and hum.Health > 0 then list[#list + 1] = e end
             end
@@ -2915,15 +3082,31 @@ function M.aliveMobs(name)
 end
 
 function M.nearestMob(name)
-    local h, folder = hrp(), workspace:FindFirstChild("Enemies")
-    if not h or not folder then return end
-    local best, bestD
+    local h = hrp()
+    if not h then return end
+    local want, myPos, best, bestD = name:lower(), h.Position, nil, nil
+    if M._core and M._core.getEnemies then
+        local entries = M._core.getEnemies()
+        for i = 1, #entries do
+            local entry = entries[i]
+            if entry.nameLower == want then
+                local hum, part = M._core.enemyParts(entry)
+                if hum and hum.Health > 0 and part then
+                    local d = (part.Position - myPos).Magnitude
+                    if not bestD or d < bestD then best, bestD = entry.model, d end
+                end
+            end
+        end
+        return best
+    end
+    local folder = workspace:FindFirstChild("Enemies")
+    if not folder then return end
     for _, e in ipairs(folder:GetChildren()) do
-        if e.Name:lower() == name:lower() then
+        if e.Name:lower() == want then
             local hum = e:FindFirstChildOfClass("Humanoid")
             local part = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
             if hum and hum.Health > 0 and part then
-                local d = (part.Position - h.Position).Magnitude
+                local d = (part.Position - myPos).Magnitude
                 if not bestD or d < bestD then best, bestD = e, d end
             end
         end
@@ -3057,7 +3240,6 @@ function M._farmStep(combat, teleport)
             teleport.go(part.Position + Vector3.new(0, M.config.heightOffset, 0))
         end
         if M.config.equip then M.equipWeapon(M.config.equipType) end
-        -- Only attack once server-tracked character is actually within range
         if dist <= M.config.attackRange then
             if M.config.bring then
                 combat.attackMany(list)
@@ -3075,7 +3257,6 @@ function M._farmStep(combat, teleport)
             local dist = (h.Position - sp).Magnitude
             if dist > 150 then
                 teleport.go(sp + Vector3.new(0, M.config.heightOffset, 0))
-                -- wait the actual fly time (distance / speed) + buffer, so we attack only once arrived
                 local waitTime = math.clamp(dist / ((teleport.config and teleport.config.speed) or 100), 0.3, 90) + 0.4
                 M._busyUntil = os.clock() + waitTime + 2
                 task.wait(waitTime)
@@ -3090,7 +3271,6 @@ function M._farmStep(combat, teleport)
     end
 end
 
--- _farmGen versions the loop: a restart bumps the gen so any stale loop exits on its next check.
 function M._runFarmLoop()
     local gen = M._farmGen
     M._core.spawn(function()
@@ -3105,10 +3285,11 @@ function M._runFarmLoop()
 end
 
 function M.startWatchdog()
-    if M._watchdogOn then return end
+    M._watchGen = (M._watchGen or 0) + 1
+    local wgen = M._watchGen
     M._watchdogOn = true
     M._core.spawn(function()
-        while M._farmOn do
+        while M._farmOn and M._watchGen == wgen do
             local now = os.clock()
             if M._lastTick and now > (M._busyUntil or 0) and (now - M._lastTick) > 4 then
                 if M._core then M._core.warn("farm watchdog: restarting loop") end
@@ -3119,7 +3300,7 @@ function M.startWatchdog()
             end
             task.wait(2)
         end
-        M._watchdogOn = false
+        if M._watchGen == wgen then M._watchdogOn = false end
     end)
 end
 
@@ -3136,10 +3317,12 @@ function M.stopAll()
     autoCancelTween()
     M._farmOn, M._bossOn, M._nearestOn, M._boneOn = false, false, false, false
     M._farmGen = (M._farmGen or 0) + 1
+    M._watchGen = (M._watchGen or 0) + 1
     M._nearestGen = (M._nearestGen or 0) + 1
     M._bossGen = (M._bossGen or 0) + 1
     M._boneGen = (M._boneGen or 0) + 1
     M._target, M._anchor, M._collecting = nil, nil, false
+    if M._syncStepConn then M._syncStepConn() end
     local fr = M._core and M._core.modules.fruits
     if fr and fr._chestOn then fr.setChestFarm(false) end
     M._syncFarmUI(M.farmMode, false)
@@ -3150,6 +3333,7 @@ function M.setBoneFarm(on)
     M._boneOn = on and true or false
     M._boneGen = (M._boneGen or 0) + 1
     if on then M._farmOn, M._bossOn, M._nearestOn = false, false, false end
+    if M._syncStepConn then M._syncStepConn() end
     if not (on and M._core) then return end
     local gen = M._boneGen
     M._target, M._anchor = nil, nil
@@ -3157,18 +3341,19 @@ function M.setBoneFarm(on)
         local combat, teleport = M._core.modules.combat, M._core.modules.teleport
         if combat and combat.setupHitId then combat.setupHitId() end
         while M._boneOn and M._boneGen == gen do
-            local h, folder = hrp(), workspace:FindFirstChild("Enemies")
+            local h = hrp()
             local list, best, bestD = {}, nil, nil
-            if h and folder then
+            if h then
                 local myPos = h.Position
-                for _, e in ipairs(folder:GetChildren()) do
-                    if M.boneMobs[e.Name:lower()] then
-                        local hum = e:FindFirstChildOfClass("Humanoid")
-                        local ep = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                local entries = M._core.getEnemies()
+                for i = 1, #entries do
+                    local entry = entries[i]
+                    if M.boneMobs[entry.nameLower] then
+                        local hum, ep = M._core.enemyParts(entry)
                         if hum and hum.Health > 0 and ep then
-                            list[#list + 1] = e
+                            list[#list + 1] = entry.model
                             local d = (ep.Position - myPos).Magnitude
-                            if not bestD or d < bestD then best, bestD = e, d end
+                            if not bestD or d < bestD then best, bestD = entry.model, d end
                         end
                     end
                 end
@@ -3228,6 +3413,7 @@ function M.setFarm(on)
     autoCancelTween()
     M._farmOn = on
     if on then M._bossOn, M._nearestOn, M._boneOn = false, false, false end
+    if M._syncStepConn then M._syncStepConn() end
     if not M._core then return end
     M._curKey, M._target, M._collecting, M._anchor = nil, nil, false, nil
     M._killCount, M._killReq, M._prevAlive = 0, 8, nil
@@ -3250,6 +3436,7 @@ function M.setNearestFarm(on)
     M._nearestOn = on
     M._nearestGen = (M._nearestGen or 0) + 1
     if on then M._farmOn, M._bossOn, M._boneOn = false, false, false end
+    if M._syncStepConn then M._syncStepConn() end
     if not (on and M._core) then return end
     local gen = M._nearestGen
     M._mobName, M._anchor, M._target = nil, nil, nil
@@ -3285,6 +3472,7 @@ function M.setBossFarm(on)
     M._bossOn = on
     M._bossGen = (M._bossGen or 0) + 1
     if on then M._farmOn, M._nearestOn, M._boneOn = false, false, false end
+    if M._syncStepConn then M._syncStepConn() end
     if not (on and M._core) then return end
     local gen = M._bossGen
     M._target = nil
@@ -3343,6 +3531,8 @@ end
 
 function M.stop()
     M._statAuto, M._farmOn, M._bossOn, M._nearestOn, M._boneOn = false, false, false, false, false
+    M._watchGen = (M._watchGen or 0) + 1
+    if M._syncStepConn then M._syncStepConn() end
     local h = hrp()
     if h and h.Anchored then h.Anchored = false end
 end
@@ -3351,35 +3541,41 @@ function M.init(Core, UI)
     M._core, M._ui = Core, UI
 
     local cachedY, cachedOffset = nil, Vector3.zero
-    -- Run on Stepped (before physics & server replication) and NEVER overwrite CFrame during an active tween.
-    Core.track(RunService.Stepped:Connect(function()
-        if not (M._farmOn or M._bossOn or M._nearestOn or M._boneOn) then return end
-        local tp = M._core and M._core.modules.teleport
-        if tp and tp.isActive and tp.isActive() then return end
-        local h = hrp()
-        if not h then return end
-        if h.Anchored then h.Anchored = false end
-        if M._collecting then return end
+    local cachedMobName, cachedMobLower = nil, nil
+    local function dropStepConn()
+        if M._stepConn then pcall(function() M._stepConn:Disconnect() end); M._stepConn = nil end
+    end
+    M._syncStepConn = function()
+        if not (M._farmOn or M._bossOn or M._nearestOn or M._boneOn) then dropStepConn(); return end
+        if M._stepConn then return end
+        M._stepConn = RunService.Stepped:Connect(function()
+            if not (M._farmOn or M._bossOn or M._nearestOn or M._boneOn) then dropStepConn(); return end
+            local tp = M._core and M._core.modules.teleport
+            if tp and tp.isActive and tp.isActive() then return end
+            local h = hrp()
+            if not h then return end
+            if h.Anchored then h.Anchored = false end
+            if M._collecting then return end
 
-        local oy = M.config.heightOffset
-        if oy ~= cachedY then cachedY, cachedOffset = oy, Vector3.new(0, oy, 0) end
+            local oy = M.config.heightOffset
+            if oy ~= cachedY then cachedY, cachedOffset = oy, Vector3.new(0, oy, 0) end
 
-        if M.config.bring and M._anchor then
-            if (h.Position - (M._anchor + cachedOffset)).Magnitude <= M.config.hoverRange then
-                h.CFrame = CFrame.new(M._anchor + cachedOffset) * h.CFrame.Rotation
-                h.AssemblyLinearVelocity = Vector3.zero
-            end
-            local mobName = M._mobName
-            if mobName then
-                local mobLower = mobName:lower()
-                local folder = workspace:FindFirstChild("Enemies")
-                if folder then
+            if M.config.bring and M._anchor then
+                if (h.Position - (M._anchor + cachedOffset)).Magnitude <= M.config.hoverRange then
+                    h.CFrame = CFrame.new(M._anchor + cachedOffset) * h.CFrame.Rotation
+                    h.AssemblyLinearVelocity = Vector3.zero
+                end
+                local mobName = M._mobName
+                if mobName then
+                    if mobName ~= cachedMobName then cachedMobName, cachedMobLower = mobName, mobName:lower() end
                     local anchorCF = CFrame.new(M._anchor)
-                    for _, e in ipairs(folder:GetChildren()) do
-                        if e.Name:lower() == mobLower then
-                            local hum = e:FindFirstChildOfClass("Humanoid")
-                            local ep = e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart
+                    local entries = Core.getEnemies()
+                    for i = 1, #entries do
+                        local entry = entries[i]
+                        if entry.nameLower == cachedMobLower then
+                            local hum, ep = Core.enemyParts(entry)
                             if hum and hum.Health > 0 and ep then
+                                local e = entry.model
                                 if not M._decollided[e] then
                                     for _, bp in ipairs(e:GetDescendants()) do
                                         if bp:IsA("BasePart") then bp.CanCollide = false end
@@ -3392,16 +3588,18 @@ function M.init(Core, UI)
                         end
                     end
                 end
+            else
+                local t = M._target
+                local part = t and (t:FindFirstChild("HumanoidRootPart") or t.PrimaryPart)
+                if part and (part.Position - h.Position).Magnitude <= M.config.hoverRange then
+                    h.CFrame = CFrame.new(part.Position + cachedOffset) * h.CFrame.Rotation
+                    h.AssemblyLinearVelocity = Vector3.zero
+                end
             end
-        else
-            local t = M._target
-            local part = t and (t:FindFirstChild("HumanoidRootPart") or t.PrimaryPart)
-            if part and (part.Position - h.Position).Magnitude <= M.config.hoverRange then
-                h.CFrame = CFrame.new(part.Position + cachedOffset) * h.CFrame.Rotation
-                h.AssemblyLinearVelocity = Vector3.zero
-            end
-        end
-    end))
+        end)
+    end
+    Core.onCleanup(dropStepConn)
+    M._syncStepConn()
 
     local page = UI.page("Farm")
 
@@ -3471,7 +3669,6 @@ return M
 end)()
 
 genv.__BF_PLAYER = (function()
--- Player: ESP, mobility (NoClip / Walk on Water / Speed / Jump), Haki keep-on, Anti-AFK.
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local RS = game:GetService("ReplicatedStorage")
@@ -3516,11 +3713,19 @@ function M.others()
     return t
 end
 
+local function dropConn(key)
+    local c = M[key]
+    if c then pcall(function() c:Disconnect() end); M[key] = nil end
+end
+
 function M.setESP(on)
     M._espOn = on
     if not on then
+        dropConn("_espConn")
         for _, e in pairs(M._esp) do pcall(function() e.hl:Destroy(); e.bb:Destroy() end) end
         M._esp = {}
+    elseif M._syncEspConn then
+        M._syncEspConn()
     end
 end
 
@@ -3582,6 +3787,7 @@ function M.setAntiAfk(on) M.config.antiAfk = on and true or false end
 function M.stop()
     M.setESP(false)
     M.config.ken, M.config.buso = false, false
+    dropConn("_espConn"); dropConn("_noclipConn"); dropConn("_statConn"); dropConn("_waterConn")
     if M._platform then M._platform:Destroy(); M._platform = nil end
     local h = myHum()
     if h then h.WalkSpeed = 16 end
@@ -3608,11 +3814,11 @@ function M.init(Core, UI)
     local page = UI.page("Settings")
 
     UI.section(page, "MOBILITY")
-    UI.toggle(page, "NoClip", "Walk through walls", false, function(s) M.config.noclip = s end)
-    UI.toggle(page, "Walk on Water", "Invisible platform over water", true, function(s) M.config.walkWater = s end)
-    UI.toggle(page, "Speed boost", "Faster walk speed", false, function(s) M.config.speedOn = s end)
+    UI.toggle(page, "NoClip", "Walk through walls", false, function(s) M.config.noclip = s; if M._syncNoclipConn then M._syncNoclipConn() end end)
+    UI.toggle(page, "Walk on Water", "Invisible platform over water", true, function(s) M.config.walkWater = s; if M._syncWaterConn then M._syncWaterConn() end end)
+    UI.toggle(page, "Speed boost", "Faster walk speed", false, function(s) M.config.speedOn = s; if M._syncStatConn then M._syncStatConn() end end)
     UI.slider(page, "Walk speed", "Speed value", 16, 300, M.config.walkSpeed, function(v) M.config.walkSpeed = v end)
-    UI.toggle(page, "Super jump", "Higher jump", false, function(s) M.config.jumpOn = s end)
+    UI.toggle(page, "Super jump", "Higher jump", false, function(s) M.config.jumpOn = s; if M._syncStatConn then M._syncStatConn() end end)
     UI.slider(page, "Jump power", "Jump value", 50, 500, M.config.jumpPower, function(v) M.config.jumpPower = v end)
 
     UI.section(page, "HAKI")
@@ -3631,97 +3837,104 @@ function M.init(Core, UI)
     end))
 
     local espAcc = 0
-    Core.track(RunService.Heartbeat:Connect(function(dt)
-        if not M._espOn then return end
-        espAcc = espAcc + dt
-        if espAcc < 0.15 then return end
-        espAcc = 0
-        local mh = myHrp()
-        local myPos = mh and mh.Position
-        for _, p in ipairs(Players:GetPlayers()) do
-            local ch = p ~= LP and p.Character
-            if ch then
-                local e = M._esp[p]
-                if e and e.char ~= ch then pcall(function() e.hl:Destroy(); e.bb:Destroy() end); e, M._esp[p] = nil, nil end
-                if not e then e = makeEsp(ch); M._esp[p] = e end
-                local h = hrp(ch)
-                local d = (h and myPos) and math.floor((h.Position - myPos).Magnitude) or 0
-                if e.lastDist ~= d then
-                    e.lastDist = d
-                    e.lbl.Text = p.Name .. "\n" .. d .. "m"
+    M._syncEspConn = function()
+        if not M._espOn then dropConn("_espConn"); return end
+        if M._espConn then return end
+        espAcc = 0.15
+        M._espConn = RunService.Heartbeat:Connect(function(dt)
+            if not M._espOn then dropConn("_espConn"); return end
+            espAcc = espAcc + dt
+            if espAcc < 0.15 then return end
+            espAcc = 0
+            local mh = myHrp()
+            local myPos = mh and mh.Position
+            for _, p in ipairs(Players:GetPlayers()) do
+                local ch = p ~= LP and p.Character
+                if ch then
+                    local e = M._esp[p]
+                    if e and e.char ~= ch then pcall(function() e.hl:Destroy(); e.bb:Destroy() end); e, M._esp[p] = nil, nil end
+                    if not e then e = makeEsp(ch); M._esp[p] = e end
+                    local h = hrp(ch)
+                    local d = (h and myPos) and math.floor((h.Position - myPos).Magnitude) or 0
+                    if e.lastDist ~= d then
+                        e.lastDist = d
+                        e.lbl.Text = p.Name .. "\n" .. d .. "m"
+                    end
                 end
-            end
-        end
-    end))
-
-    local charParts = {}
-    local charConns = {}
-    local function clearCharConns()
-        for i = 1, #charConns do pcall(function() charConns[i]:Disconnect() end) end
-        charConns = {}
-    end
-    local function bindCharParts(ch)
-        clearCharConns()
-        charParts = {}
-        if not ch then return end
-        for _, d in ipairs(ch:GetDescendants()) do
-            if d:IsA("BasePart") then charParts[#charParts + 1] = d end
-        end
-        charConns[#charConns + 1] = ch.DescendantAdded:Connect(function(d)
-            if d:IsA("BasePart") then charParts[#charParts + 1] = d end
-        end)
-        charConns[#charConns + 1] = ch.DescendantRemoving:Connect(function(d)
-            for i = #charParts, 1, -1 do
-                if charParts[i] == d then table.remove(charParts, i); break end
             end
         end)
     end
-    bindCharParts(LP.Character)
-    Core.track(LP.CharacterAdded:Connect(bindCharParts))
-    Core.onCleanup(clearCharConns)
 
-    Core.track(RunService.Stepped:Connect(function()
-        if not M.config.noclip then return end
-        for i = 1, #charParts do
-            local part = charParts[i]
-            if part.Parent and part.CanCollide then part.CanCollide = false end
-        end
-    end))
-
-    -- RenderStepped runs after the game's own controller, so our values win the frame.
-    Core.track(RunService.RenderStepped:Connect(function()
-        local h = myHum()
-        if h then
-            if M.config.speedOn then h.WalkSpeed = M.config.walkSpeed end
-            if M.config.jumpOn then h.UseJumpPower = true; h.JumpPower = M.config.jumpPower end
-        end
-    end))
-
-    Core.track(RunService.Heartbeat:Connect(function()
-        local hp = myHrp()
-        local h = myHum()
-        -- Pause the platform while farming: Sea 3 submerged islands are underwater, and the
-        -- platform would shove the character back up to the surface, away from the mobs.
-        local farm = M._core and M._core.modules.farm
-        local farming = farm and (farm._farmOn or farm._bossOn or farm._nearestOn)
-        if M.config.walkWater and not farming and hp and h then
-            local swimming = (h:GetState() == Enum.HumanoidStateType.Swimming)
-            if swimming and not M._platform then
-                M._platform = Instance.new("Part")
-                M._platform.Size = Vector3.new(30, 1, 30); M._platform.Anchored = true
-                M._platform.CanCollide = true; M._platform.Transparency = 1; M._platform.Parent = workspace
-                M._waterY = hp.Position.Y - 1
+    M._syncNoclipConn = function()
+        if not M.config.noclip then dropConn("_noclipConn"); return end
+        if M._noclipConn then return end
+        M._noclipConn = RunService.Stepped:Connect(function()
+            if not M.config.noclip then dropConn("_noclipConn"); return end
+            local charParts = Core.getCharParts()
+            for i = 1, #charParts do
+                local part = charParts[i]
+                if part.Parent and part.CanCollide then part.CanCollide = false end
             end
-            if M._platform then
-                M._platform.Position = Vector3.new(hp.Position.X, M._waterY, hp.Position.Z)
-                if hp.Position.Y < M._waterY + 1 then
-                    hp.CFrame = CFrame.new(hp.Position.X, M._waterY + 3, hp.Position.Z)
+        end)
+    end
+
+    M._syncStatConn = function()
+        if not (M.config.speedOn or M.config.jumpOn) then dropConn("_statConn"); return end
+        if M._statConn then return end
+        M._statConn = RunService.RenderStepped:Connect(function()
+            if not (M.config.speedOn or M.config.jumpOn) then dropConn("_statConn"); return end
+            local h = myHum()
+            if h then
+                if M.config.speedOn and h.WalkSpeed ~= M.config.walkSpeed then h.WalkSpeed = M.config.walkSpeed end
+                if M.config.jumpOn then
+                    if not h.UseJumpPower then h.UseJumpPower = true end
+                    if h.JumpPower ~= M.config.jumpPower then h.JumpPower = M.config.jumpPower end
                 end
             end
-        elseif M._platform then
-            M._platform:Destroy(); M._platform = nil
+        end)
+    end
+
+    M._syncWaterConn = function()
+        if not M.config.walkWater then
+            dropConn("_waterConn")
+            if M._platform then M._platform:Destroy(); M._platform = nil end
+            return
         end
-    end))
+        if M._waterConn then return end
+        M._waterConn = RunService.Heartbeat:Connect(function()
+            if not M.config.walkWater then
+                dropConn("_waterConn")
+                if M._platform then M._platform:Destroy(); M._platform = nil end
+                return
+            end
+            local hp = myHrp()
+            local h = myHum()
+            local farm = M._core and M._core.modules.farm
+            local farming = farm and (farm._farmOn or farm._boneOn or farm._bossOn or farm._nearestOn)
+            if not farming and hp and h then
+                local swimming = (h:GetState() == Enum.HumanoidStateType.Swimming)
+                if swimming and not M._platform then
+                    M._platform = Instance.new("Part")
+                    M._platform.Size = Vector3.new(30, 1, 30); M._platform.Anchored = true
+                    M._platform.CanCollide = true; M._platform.Transparency = 1; M._platform.Parent = workspace
+                    M._waterY = hp.Position.Y - 1
+                end
+                if M._platform then
+                    M._platform.Position = Vector3.new(hp.Position.X, M._waterY, hp.Position.Z)
+                    if hp.Position.Y < M._waterY + 1 then
+                        hp.CFrame = CFrame.new(hp.Position.X, M._waterY + 3, hp.Position.Z)
+                    end
+                end
+            elseif M._platform then
+                M._platform:Destroy(); M._platform = nil
+            end
+        end)
+    end
+
+    Core.onCleanup(function()
+        dropConn("_espConn"); dropConn("_noclipConn"); dropConn("_statConn"); dropConn("_waterConn")
+    end)
+    M._syncEspConn(); M._syncNoclipConn(); M._syncStatConn(); M._syncWaterConn()
 
     Core.register("player", M)
     return M
@@ -3731,7 +3944,6 @@ return M
 end)()
 
 genv.__BF_FRUITS = (function()
--- Fruits: devil-fruit finder/teleport + gacha rolls.
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local LP = Players.LocalPlayer
@@ -3926,46 +4138,69 @@ function M.groundFruits()
     return t
 end
 
+local function clearConns(list)
+    if not list then return end
+    for i = 1, #list do pcall(function() list[i]:Disconnect() end) end
+end
+local function attachFruitEsp(f)
+    if M._fruitEspMap[f] then return end
+    local part = fruitPart(f)
+    if not part then return end
+    local hl = Instance.new("Highlight")
+    hl.FillColor = Color3.fromRGB(120, 220, 255)
+    hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+    hl.Adornee = part; hl.Parent = part
+    local bb = Instance.new("BillboardGui")
+    bb.Size = UDim2.fromOffset(150, 20); bb.StudsOffset = Vector3.new(0, 2.5, 0)
+    bb.AlwaysOnTop = true; bb.Adornee = part; bb.Parent = part
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1; lbl.Size = UDim2.fromScale(1, 1)
+    lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 13
+    lbl.TextColor3 = Color3.fromRGB(120, 220, 255); lbl.TextStrokeTransparency = 0.4
+    lbl.Parent = bb
+    M._fruitEspMap[f] = { hl = hl, bb = bb, lbl = lbl, part = part, lastDist = -1 }
+end
+local function removeFruitEsp(f)
+    local e = M._fruitEspMap[f]
+    if not e then return end
+    pcall(function() e.hl:Destroy(); e.bb:Destroy() end)
+    M._fruitEspMap[f] = nil
+end
+
 function M.setFruitESP(on)
     M._fruitEsp = on
     M._fruitEspGen = (M._fruitEspGen or 0) + 1
+    clearConns(M._fruitEspConns); M._fruitEspConns = nil
     if not on then
         for _, e in pairs(M._fruitEspMap) do pcall(function() e.hl:Destroy(); e.bb:Destroy() end) end
         M._fruitEspMap = {}
         return
     end
     if not M._core then return end
+    for _, f in ipairs(M.groundFruits()) do attachFruitEsp(f) end
+    M._fruitEspConns = {
+        workspace.ChildAdded:Connect(function(c)
+            if M._fruitEsp and c:IsA("Tool") and (c:GetAttribute("OriginalName") or c.Name:find("-")) then
+                task.defer(function() if M._fruitEsp and c.Parent then attachFruitEsp(c) end end)
+            end
+        end),
+        workspace.ChildRemoved:Connect(removeFruitEsp),
+    }
     local gen = M._fruitEspGen
     M._core.spawn(function()
         while M._fruitEsp and M._fruitEspGen == gen do
-            local live, h = {}, hrp()
-            for _, f in ipairs(M.groundFruits()) do
-                local part = fruitPart(f)
-                if part then
-                    live[f] = true
-                    local e = M._fruitEspMap[f]
-                    if not e then
-                        local hl = Instance.new("Highlight")
-                        hl.FillColor = Color3.fromRGB(120, 220, 255)
-                        hl.OutlineColor = Color3.fromRGB(255, 255, 255)
-                        hl.Adornee = part; hl.Parent = part
-                        local bb = Instance.new("BillboardGui")
-                        bb.Size = UDim2.fromOffset(150, 20); bb.StudsOffset = Vector3.new(0, 2.5, 0)
-                        bb.AlwaysOnTop = true; bb.Adornee = part; bb.Parent = part
-                        local lbl = Instance.new("TextLabel")
-                        lbl.BackgroundTransparency = 1; lbl.Size = UDim2.fromScale(1, 1)
-                        lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 13
-                        lbl.TextColor3 = Color3.fromRGB(120, 220, 255); lbl.TextStrokeTransparency = 0.4
-                        lbl.Parent = bb
-                        e = { hl = hl, bb = bb, lbl = lbl, part = part }
-                        M._fruitEspMap[f] = e
-                    end
-                    local d = h and math.floor((part.Position - h.Position).Magnitude) or 0
-                    e.lbl.Text = ("%s  %dm"):format(f.Name, d)
-                end
-            end
+            local h = hrp()
+            local myPos = h and h.Position
             for f, e in pairs(M._fruitEspMap) do
-                if not live[f] then pcall(function() e.hl:Destroy(); e.bb:Destroy() end); M._fruitEspMap[f] = nil end
+                if not (f.Parent and e.part and e.part.Parent) then
+                    removeFruitEsp(f)
+                else
+                    local d = myPos and math.floor((e.part.Position - myPos).Magnitude) or 0
+                    if e.lastDist ~= d then
+                        e.lastDist = d
+                        e.lbl.Text = ("%s  %dm"):format(f.Name, d)
+                    end
+                end
             end
             task.wait(0.5)
         end
@@ -4013,25 +4248,66 @@ function M.setCollect(on)
     end
 end
 
-M._chestCache, M._chestCacheAt = nil, 0
+M._chestCache, M._chestCacheAt, M._chestByModel = nil, 0, {}
+local function isChestModel(d)
+    return d:IsA("Model") and (d.Name:match("^Chest%d*$") or d.Name == "SilverChest")
+end
+local function addChest(d)
+    if not M._chestCache or not d:IsA("Model") or M._chestByModel[d] or not isChestModel(d) then return end
+    task.defer(function()
+        if not (M._chestCache and d.Parent) or M._chestByModel[d] then return end
+        local ok, piv = pcall(function() return d:GetPivot().Position end)
+        if ok then
+            local entry = { model = d, pos = piv }
+            M._chestByModel[d] = entry
+            M._chestCache[#M._chestCache + 1] = entry
+        end
+    end)
+end
+local function removeChest(d)
+    local entry = M._chestByModel[d]
+    if not entry or not M._chestCache then return end
+    M._chestByModel[d] = nil
+    for i = #M._chestCache, 1, -1 do
+        if M._chestCache[i] == entry then table.remove(M._chestCache, i); break end
+    end
+end
+local function syncChestWatch()
+    if not (M._chestOn or M._chestEspOn) then
+        clearConns(M._chestConns); M._chestConns = nil
+        return
+    end
+    if M._chestConns then return end
+    M._chestConns = {
+        workspace.DescendantAdded:Connect(addChest),
+        workspace.DescendantRemoving:Connect(removeChest),
+    }
+end
 function M.chests(forceRefresh)
     local now = os.clock()
-    if not forceRefresh and M._chestCache and (now - M._chestCacheAt) < 10 then
-        local live = {}
-        for _, ch in ipairs(M._chestCache) do
-            if ch.model.Parent then live[#live + 1] = ch end
+    if not forceRefresh and M._chestCache then
+        for i = #M._chestCache, 1, -1 do
+            local ch = M._chestCache[i]
+            if not ch.model.Parent then
+                M._chestByModel[ch.model] = nil
+                table.remove(M._chestCache, i)
+            end
         end
-        M._chestCache = live
-        return live
+        return M._chestCache
     end
-    local t = {}
+    local t, by = {}, {}
     for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("Model") and (d.Name:match("^Chest%d*$") or d.Name == "SilverChest") then
+        if isChestModel(d) then
             local ok, piv = pcall(function() return d:GetPivot().Position end)
-            if ok then t[#t + 1] = { model = d, pos = piv } end
+            if ok then
+                local entry = { model = d, pos = piv }
+                by[d] = entry
+                t[#t + 1] = entry
+            end
         end
     end
-    M._chestCache, M._chestCacheAt = t, now
+    M._chestCache, M._chestByModel, M._chestCacheAt = t, by, now
+    syncChestWatch()
     return t
 end
 
@@ -4041,6 +4317,7 @@ function M.setChestFarm(on)
     M._chestOn = on
     M._chestGen = (M._chestGen or 0) + 1
     M._collected = setmetatable({}, { __mode = "k" })
+    syncChestWatch()
     if not (on and M._core) then return end
     local gen = M._chestGen
     M._core.spawn(function()
@@ -4058,7 +4335,6 @@ function M.setChestFarm(on)
                 if not best then
                     if M._ui then M._ui.notify("No chest to collect") end
                     M._collected = setmetatable({}, { __mode = "k" })
-                    M._chestCacheAt = 0
                     task.wait(3)
                 else
                     local speed = (tp.config and tp.config.speed) or 200
@@ -4075,6 +4351,7 @@ end
 
 function M.setChestESP(on)
     M._chestEspOn = on
+    syncChestWatch()
     if not on then
         if M._core then M._core.cancelTask("fruits.chestEsp") end
         for _, hl in pairs(M._chestEsp) do pcall(function() hl:Destroy() end) end
@@ -4104,12 +4381,17 @@ function M.setChestESP(on)
 end
 
 function M.stop()
-    M._fruitEsp, M._collect, M._snipe, M._store, M._random, M._chestOn = false, false, false, false, false, false
+    M._fruitEsp, M._collect, M._snipe, M._store, M._random, M._chestOn, M._chestEspOn = false, false, false, false, false, false, false
     M.setFruitESP(false); M.setChestESP(false)
+    clearConns(M._chestConns); M._chestConns = nil
 end
 
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
+    Core.onCleanup(function()
+        clearConns(M._fruitEspConns); M._fruitEspConns = nil
+        clearConns(M._chestConns); M._chestConns = nil
+    end)
 
     local fp = UI.page("Fruits")
     UI.section(fp, "WORLD FRUITS")
@@ -4146,7 +4428,6 @@ return M
 end)()
 
 genv.__BF_SHOP = (function()
--- Shop: per-sea dealers, auto-buy legendary swords (Rengoku/Oroshi/Shizu).
 local RS = game:GetService("ReplicatedStorage")
 
 local M = {}
@@ -4354,7 +4635,6 @@ return M
 end)()
 
 genv.__BF_EVENTS = (function()
--- Events: raid automation + sea events (Sea 2 / Sea 3).
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local TPS = game:GetService("TeleportService")
@@ -4441,13 +4721,34 @@ local function equipChip()
     end
     return chipEquipped()
 end
+local function nearbyParts(pos, radius)
+    local ok, parts = pcall(function()
+        return workspace:GetPartBoundsInRadius(pos, radius)
+    end)
+    if ok and type(parts) == "table" then return parts end
+    return nil
+end
 local function firePromptsNear(pos, radius)
-    local n = 0
+    radius = radius or 30
+    local n, seen = 0, {}
+    local parts = nearbyParts(pos, radius)
+    if parts then
+        for i = 1, #parts do
+            local part = parts[i]
+            for _, d in ipairs(part:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and not seen[d] then
+                    seen[d] = true
+                    pcall(fireprompt, d); n = n + 1
+                end
+            end
+        end
+        return n
+    end
     for _, d in ipairs(workspace:GetDescendants()) do
         if d:IsA("ProximityPrompt") then
             local part = d.Parent
             local pp = part and part:IsA("BasePart") and part.Position
-            if pp and (pp - pos).Magnitude <= (radius or 30) then pcall(fireprompt, d); n = n + 1 end
+            if pp and (pp - pos).Magnitude <= radius then pcall(fireprompt, d); n = n + 1 end
         end
     end
     return n
@@ -4465,11 +4766,25 @@ local function triggerAround(pos, radius)
     end
     if not list then
         list = {}
-        for _, d in ipairs(workspace:GetDescendants()) do
-            if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("TouchTransmitter") then
-                local part = d:FindFirstAncestorWhichIsA("BasePart") or (d.Parent and d.Parent:IsA("BasePart") and d.Parent)
-                if part and (part.Position - pos).Magnitude <= radius then
-                    list[#list + 1] = { d = d, part = part }
+        local seen = {}
+        local parts = nearbyParts(pos, radius)
+        if parts then
+            for i = 1, #parts do
+                local part = parts[i]
+                for _, d in ipairs(part:GetDescendants()) do
+                    if not seen[d] and (d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("TouchTransmitter")) then
+                        seen[d] = true
+                        list[#list + 1] = { d = d, part = part }
+                    end
+                end
+            end
+        else
+            for _, d in ipairs(workspace:GetDescendants()) do
+                if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("TouchTransmitter") then
+                    local part = d:FindFirstAncestorWhichIsA("BasePart") or (d.Parent and d.Parent:IsA("BasePart") and d.Parent)
+                    if part and (part.Position - pos).Magnitude <= radius then
+                        list[#list + 1] = { d = d, part = part }
+                    end
                 end
             end
         end
@@ -4666,7 +4981,6 @@ return M
 end)()
 
 genv.__BF_EXTRAS = (function()
--- Extras: Sea 3 misc (Race V4, Cake Prince, Rip Indra).
 local RS = game:GetService("ReplicatedStorage")
 
 local M = {}
@@ -4748,7 +5062,6 @@ return M
 end)()
 
 genv.__BF_INFO = (function()
--- Info: status tab (executor, sea, player, logs).
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local LP = Players.LocalPlayer
@@ -4841,7 +5154,7 @@ function M.init(Core, UI)
             end
             if realmMod then
                 local ok, sea = pcall(function() return realmMod.getCurrentSeaAsync() end)
-                if ok and sea then M.sea = sea; UI.setSea(sea) end
+                if ok and sea and sea ~= M.sea then M.sea = sea; UI.setSea(sea) end
             end
         end
         if UI.gui and UI.gui.Enabled and (not UI.root or UI.root.Visible) and page.Visible then
@@ -4867,7 +5180,6 @@ function M.stop() M._running = false end
 return M
 end)()
 
--- Entry point: wires Core + modules, builds the UI, restores the last saved config.
 local genv = (getgenv and getgenv()) or _G
 
 if genv.BF then genv.BF.unload() end

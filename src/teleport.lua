@@ -131,10 +131,29 @@ local function ensureFlyBV(hrp)
     return bv
 end
 
+local function disconnectStepConn()
+    if M._stepConn then pcall(function() M._stepConn:Disconnect() end); M._stepConn = nil end
+end
+local function ensureStepConn()
+    if M._stepConn then return end
+    M._stepConn = RunService.Stepped:Connect(function()
+        if not M._tween then disconnectStepConn(); return end
+        local parts = (M._core and M._core.getCharParts and M._core.getCharParts()) or M._charParts
+        for i = 1, #parts do
+            local part = parts[i]
+            if part.Parent and part.CanCollide then
+                if M._savedCollide[part] == nil then M._savedCollide[part] = true end
+                part.CanCollide = false
+            end
+        end
+    end)
+end
+
 function M.cancel()
     M._tweenTarget = nil
     if M._tweenConn then pcall(function() M._tweenConn:Disconnect() end); M._tweenConn = nil end
     if M._tween then pcall(function() M._tween:Cancel() end); M._tween = nil end
+    disconnectStepConn()
     clearFlyBV()
     restoreCollide()
 end
@@ -164,11 +183,13 @@ function M.go(pos)
     local goal = CFrame.new(pos) * hrp.CFrame.Rotation
     local tw = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), { CFrame = goal })
     M._tween = tw
+    ensureStepConn()
     M._tweenConn = tw.Completed:Connect(function()
         if M._tween == tw then
             M._tween = nil
             M._tweenTarget = nil
             if M._tweenConn then M._tweenConn:Disconnect(); M._tweenConn = nil end
+            disconnectStepConn()
             clearFlyBV()
             restoreCollide()
         end
@@ -262,45 +283,9 @@ function M.stop() M.cancel(); M._seaOn, M._sea3On = false, false end
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
 
-    local charConns = {}
-    local function clearCharConns()
-        for i = 1, #charConns do pcall(function() charConns[i]:Disconnect() end) end
-        charConns = {}
-    end
-    local function bindCharParts(ch)
-        clearCharConns()
-        local parts = {}
-        M._charParts = parts
-        if not ch then return end
-        for _, d in ipairs(ch:GetDescendants()) do
-            if d:IsA("BasePart") then parts[#parts + 1] = d end
-        end
-        charConns[#charConns + 1] = ch.DescendantAdded:Connect(function(d)
-            if d:IsA("BasePart") then parts[#parts + 1] = d end
-        end)
-        charConns[#charConns + 1] = ch.DescendantRemoving:Connect(function(d)
-            for i = #parts, 1, -1 do
-                if parts[i] == d then table.remove(parts, i); break end
-            end
-        end)
-    end
-    bindCharParts(LP.Character)
-    Core.track(LP.CharacterAdded:Connect(bindCharParts))
-    Core.onCleanup(clearCharConns)
-
-    -- During a tween: Stepped noclip before physics step; restore original CanCollide when done.
-    -- Never Anchor the char or zero AssemblyLinearVelocity on Heartbeat (causes server desync).
-    Core.track(RunService.Stepped:Connect(function()
-        if not M._tween then return end
-        local parts = M._charParts
-        for i = 1, #parts do
-            local part = parts[i]
-            if part.Parent and part.CanCollide then
-                if M._savedCollide[part] == nil then M._savedCollide[part] = true end
-                part.CanCollide = false
-            end
-        end
-    end))
+    -- Shared character part cache from Core (no duplicate Descendant listeners) + lazy Stepped noclip during tween.
+    M._charParts = Core.getCharParts()
+    Core.onCleanup(disconnectStepConn)
 
     local page = UI.page("Travel")
 
