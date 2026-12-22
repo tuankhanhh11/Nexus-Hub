@@ -16,9 +16,11 @@ M.SPEEDS = {
 M.config = {
     range = 120, delay = 0.15,
     targetPlayers = true, playerRange = 60,
-    fast = false, fastMode = "Medium",
+    fast = true, fastMode = "Fast",
     auraRange = 60, losCheck = true,
-    aimSmooth = 0.15,
+    aimSmooth = 0.15, aimPredict = true, aimPredictScale = 0.14, aimFov = 180,
+    comboCycle = false, comboDelay = 0.35,
+    orbit = false, orbitRadius = 10, orbitSpeed = 4,
     clickInterval = 0.25,
     keys = { Z = true, X = true, C = false, V = false, F = false },
     followDist = 6, attack1v1 = false,
@@ -555,10 +557,55 @@ function M.setBounty(on)
     end)
 end
 
+function M.nearestPlayerInFov(range, fovPx)
+    local h, cam = M.hrp(), workspace.CurrentCamera
+    if not (h and cam) then return M.nearestPlayer(range) end
+    local center = cam.ViewportSize * 0.5
+    local best, bestD
+    for _, p in ipairs(Players:GetPlayers()) do
+        local ch = p ~= LP and p.Character
+        local ph = ch and ch:FindFirstChild("HumanoidRootPart")
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if ph and hum and hum.Health > 0 then
+            local wd = (ph.Position - h.Position).Magnitude
+            if not range or wd <= range then
+                local sp, onScreen = cam:WorldToViewportPoint(ph.Position)
+                if onScreen then
+                    local sd = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                    if sd <= fovPx and (not bestD or sd < bestD) then best, bestD = ch, sd end
+                end
+            end
+        end
+    end
+    return best
+end
+
+function M.setComboCycle(on)
+    M.config.comboCycle = on and true or false
+    if not M._core then return end
+    if not M.config.comboCycle then
+        M._core.cancelTask("combat.combo")
+        return
+    end
+    local order = { "Melee", "Sword", "Fruit" }
+    local step = 1
+    M._core.schedule("combat.combo", function() return math.max(M.config.comboDelay or 0.35, 0.15) end, function()
+        local farm = M._core.modules.farm
+        if farm and farm.equipWeapon then farm.equipWeapon(order[step]) end
+        for _, k in ipairs({ "Z", "X", "C", "V", "F" }) do
+            if not M.config.comboCycle then break end
+            if M.config.keys[k] then M.pressKey(k) end
+        end
+        step = (step % #order) + 1
+    end)
+end
+
 function M.stop()
     M._mobAuto, M._playerAuto, M._aura, M._autoClick, M._follow, M._capturing = false, false, false, false, false, false
-    M._bountyOn, M._noStunOn = false, false
+    M._bountyOn, M._noStunOn, M.config.comboCycle, M.config.orbit = false, false, false, false
     M.config.aim, M.config.spectate = false, false
+    if M._core then M._core.cancelTask("combat.combo") end
+    if M._orbitConn then pcall(function() M._orbitConn:Disconnect() end); M._orbitConn = nil end
     if genv.__BF_CAPTURE_STATE and genv.__BF_CAPTURE_STATE.mod == M then
         genv.__BF_CAPTURE_STATE.active = false
     end
@@ -589,10 +636,14 @@ function M.init(Core, UI)
             local cam = workspace.CurrentCamera
             if not cam then return end
             if M.config.aim then
-                local ch = M.nearestPlayer()
+                local ch = M.nearestPlayerInFov(400, M.config.aimFov or 180)
                 local ph = ch and ch:FindFirstChild("HumanoidRootPart")
                 if ph then
-                    cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, ph.Position), M.config.aimSmooth)
+                    local aimPos = ph.Position
+                    if M.config.aimPredict then
+                        aimPos = aimPos + ph.AssemblyLinearVelocity * (M.config.aimPredictScale or 0.14)
+                    end
+                    cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, aimPos), M.config.aimSmooth)
                 end
             end
             if M.config.spectate then
@@ -607,10 +658,36 @@ function M.init(Core, UI)
         end)
     end
     M._syncCamConn = syncCamConn
+    local orbitAngle = 0
+    local function syncOrbitConn()
+        if not M.config.orbit then
+            if M._orbitConn then pcall(function() M._orbitConn:Disconnect() end); M._orbitConn = nil end
+            return
+        end
+        if M._orbitConn then return end
+        M._orbitConn = RunService.Heartbeat:Connect(function(dt)
+            if not M.config.orbit then
+                if M._orbitConn then pcall(function() M._orbitConn:Disconnect() end); M._orbitConn = nil end
+                return
+            end
+            local h = M.hrp()
+            local ch = M.nearestPlayer(120)
+            local ph = ch and ch:FindFirstChild("HumanoidRootPart")
+            if h and ph then
+                orbitAngle = orbitAngle + dt * (M.config.orbitSpeed or 4)
+                local r = M.config.orbitRadius or 10
+                local p = ph.Position + Vector3.new(math.cos(orbitAngle) * r, 3, math.sin(orbitAngle) * r)
+                h.CFrame = CFrame.lookAt(p, ph.Position)
+            end
+        end)
+    end
+    M._syncOrbitConn = syncOrbitConn
     Core.onCleanup(function()
         if M._camConn then pcall(function() M._camConn:Disconnect() end); M._camConn = nil end
+        if M._orbitConn then pcall(function() M._orbitConn:Disconnect() end); M._orbitConn = nil end
     end)
     syncCamConn()
+    syncOrbitConn()
 
     local page = UI.page("Combat")
     UI.section(page, "ATTACK & SPEED")
@@ -618,7 +695,7 @@ function M.init(Core, UI)
         M.config.fastMode = mode
         M.config.fast = (mode == "Fast" or mode == "Super Fast")
     end)
-    UI.toggle(page, "Auto attack (mobs)", "Attack the nearest mob (supports Fruit M1)", false, function(s) M.setMobAuto(s) end)
+    UI.toggle(page, "Auto attack (mobs)", "Attack the nearest mob (supports Fruit M1)", true, function(s) M.setMobAuto(s) end)
     UI.slider(page, "Attack range", "Mob detection radius", 1, 300, M.config.range, function(v) M.config.range = v end)
 
     UI.section(page, "KILL AURA")
@@ -645,8 +722,16 @@ function M.init(Core, UI)
     UI.toggle(pvp, "Auto attack players", "Attack nearby players", false, function(s) M.setPlayerAuto(s) end)
     UI.slider(pvp, "Player range", "Player detection radius", 10, 200, M.config.playerRange, function(v) M.config.playerRange = v end)
     UI.toggle(pvp, "Attack players while farming", "Hit nearby players during auto-farm too", M.config.targetPlayers, function(s) M.config.targetPlayers = s end)
-    UI.toggle(pvp, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s; if M._syncCamConn then M._syncCamConn() end end)
+    UI.toggle(pvp, "Aimbot", "Lock camera on the nearest player in FOV", false, function(s) M.config.aim = s; if M._syncCamConn then M._syncCamConn() end end)
+    UI.toggle(pvp, "Aimbot prediction", "Lead moving targets by velocity", M.config.aimPredict, function(s) M.config.aimPredict = s end)
+    UI.slider(pvp, "Aim FOV", "Screen-space lock radius (px)", 40, 500, M.config.aimFov, function(v) M.config.aimFov = v end)
+    UI.slider(pvp, "Prediction x100", "Velocity lead factor (0.00 - 0.40)", 0, 40, math.floor(M.config.aimPredictScale * 100), function(v) M.config.aimPredictScale = v / 100 end)
     UI.slider(pvp, "Smoothness", "Lower = smoother", 3, 100, math.floor(M.config.aimSmooth * 100), function(v) M.config.aimSmooth = v / 100 end)
+    UI.toggle(pvp, "Pro Combo Cycle", "Rotate Melee -> Sword -> Fruit with enabled skill keys", false, function(s) M.setComboCycle(s) end)
+    UI.slider(pvp, "Combo delay (ms)", "Delay between weapon switches", 150, 1200, math.floor(M.config.comboDelay * 1000), function(v) M.config.comboDelay = v / 1000 end)
+    UI.toggle(pvp, "Orbit target", "Strafe in a circle around nearest player", false, function(s) M.config.orbit = s; if M._syncOrbitConn then M._syncOrbitConn() end end)
+    UI.slider(pvp, "Orbit radius", "Distance around target", 5, 30, M.config.orbitRadius, function(v) M.config.orbitRadius = v end)
+    UI.slider(pvp, "Orbit speed", "Angular speed", 1, 12, M.config.orbitSpeed, function(v) M.config.orbitSpeed = v end)
     UI.toggle(pvp, "Follow nearest", "Teleport onto the nearest player", false, function(s) M.setFollow(s) end)
     UI.toggle(pvp, "1v1 (attack target)", "Attack the followed player", false, function(s) M.config.attack1v1 = s end)
     UI.toggle(pvp, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s; if M._syncCamConn then M._syncCamConn() end end)

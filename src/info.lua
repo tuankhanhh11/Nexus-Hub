@@ -70,17 +70,48 @@ function M.init(Core, UI)
     v.gun = UI.stat(lg, "Gun")
     v.melee = UI.stat(lg, "Melee")
 
+    UI.section(page, "ELITE HUNTER")
+    local eg = UI.statGrid(page)
+    v.eliteStatus = UI.stat(eg, "Status")
+    v.eliteBoss = UI.stat(eg, "Active Boss")
+    v.eliteKilled = UI.stat(eg, "Killed")
+
     v.version.Text = M.VERSION
     v.executor.Text = executorName()
 
     M._running = true
-    local realmMod
-    local lastSeaCheck = 0
+    local realmMod, _commF
+    local lastSeaCheck, lastEliteProg = 0, -10
     local prev = {}
     local function setText(lbl, key, val)
         if prev[key] ~= val then prev[key] = val; lbl.Text = val end
     end
-    Core.schedule("info.poll", 2, function()
+    local function eliteInfo()
+        local ev = Core.modules.events
+        if ev and ev.findElite then
+            local model = ev.findElite()
+            if model then return "SPAWNED", model.Name, true end
+        else
+            for _, name in ipairs({ "Diablo", "Deandre", "Urban" }) do
+                if RS:FindFirstChild(name) then return "SPAWNED", name, true end
+            end
+        end
+        return "Not Spawned", "-", false
+    end
+    local function eliteProgressText()
+        if not (_commF and _commF.Parent) then
+            local r = RS:FindFirstChild("Remotes")
+            _commF = r and r:FindFirstChild("CommF_")
+        end
+        if not _commF then return "-" end
+        local ok, res = pcall(function() return _commF:InvokeServer("EliteHunter", "Progress") end)
+        if not ok or res == nil then return "-" end
+        if type(res) == "number" then return tostring(res) .. " / 30" end
+        local s = tostring(res)
+        local n = s:match("(%d+)")
+        return n and (n .. " / 30") or s
+    end
+    Core.schedule("info.poll", 1, function()
         if not M._running then Core.cancelTask("info.poll"); return end
         local now = os.clock()
         if now - lastSeaCheck >= 5 then
@@ -105,6 +136,15 @@ function M.init(Core, UI)
             setText(v.sword, "sword", equipped("Sword"))
             setText(v.gun, "gun", equipped("Gun"))
             setText(v.melee, "melee", equipped("Melee"))
+
+            local eState, eBoss, eOn = eliteInfo()
+            setText(v.eliteStatus, "eliteStatus", eState)
+            v.eliteStatus.TextColor3 = eOn and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(182, 182, 194)
+            setText(v.eliteBoss, "eliteBoss", eBoss)
+            if now - lastEliteProg >= 10 then
+                lastEliteProg = now
+                setText(v.eliteKilled, "eliteKilled", eliteProgressText())
+            end
         end
     end)
 

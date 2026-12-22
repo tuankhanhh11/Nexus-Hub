@@ -79,11 +79,12 @@ local function findScroller(inst)
     return nil
 end
 
-local function register(page, title, api)
+local function register(page, title, api, kind)
     if page and title and api and api.Get and api.Set then
         local key = page.Name .. "/" .. title
         local origSet = api.Set
         UI._controls[key] = {
+            kind = kind or "setting",
             get = api.Get,
             set = function(v)
                 UI._loadedKeys[key] = true
@@ -91,6 +92,9 @@ local function register(page, title, api)
             end,
         }
     end
+end
+local function notifyAutoSave()
+    if UI._core and UI._core.queueAutoSave then UI._core.queueAutoSave() end
 end
 
 function UI.flushDefaults()
@@ -256,6 +260,21 @@ local function buildTabIcon(parent, name, color)
         local fold = new("Frame", { Size = UDim2.fromOffset(8, 2), Position = UDim2.fromOffset(2, 9), BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 18 }, box)
         corner(topWing, 1); corner(botWing, 1); corner(fold, 1)
         addBg(topWing); addBg(botWing); addBg(fold)
+    elseif n == "farm other" then
+        local outer = new("Frame", { Size = UDim2.fromOffset(14, 14), Position = UDim2.fromOffset(2, 2), BackgroundTransparency = 1 }, box)
+        corner(outer, 7); addStroke(stroke(outer, color, 1.4, 0))
+        local dot = new("Frame", { Size = UDim2.fromOffset(4, 4), Position = UDim2.fromOffset(7, 7), BackgroundColor3 = color, BorderSizePixel = 0 }, box)
+        corner(dot, 2); addBg(dot)
+        local top = new("Frame", { Size = UDim2.fromOffset(2, 4), Position = UDim2.fromOffset(8, 0), BackgroundColor3 = color, BorderSizePixel = 0 }, box)
+        local bot = new("Frame", { Size = UDim2.fromOffset(2, 4), Position = UDim2.fromOffset(8, 14), BackgroundColor3 = color, BorderSizePixel = 0 }, box)
+        addBg(top); addBg(bot)
+    elseif n == "items" then
+        local bag = new("Frame", { Size = UDim2.fromOffset(12, 11), Position = UDim2.fromOffset(3, 5), BackgroundTransparency = 1 }, box)
+        corner(bag, 3); addStroke(stroke(bag, color, 1.4, 0))
+        local strap = new("Frame", { Size = UDim2.fromOffset(6, 4), Position = UDim2.fromOffset(6, 2), BackgroundTransparency = 1 }, box)
+        corner(strap, 2); addStroke(stroke(strap, color, 1.3, 0))
+        local clasp = new("Frame", { Size = UDim2.fromOffset(4, 2), Position = UDim2.fromOffset(7, 10), BackgroundColor3 = color, BorderSizePixel = 0 }, box)
+        corner(clasp, 1); addBg(clasp)
     elseif n == "shop" then
         -- Complete shopping cart with angled handle + basket + 2 wheels
         local handle = new("Frame", { Size = UDim2.fromOffset(5, 2), Position = UDim2.fromOffset(0, 3), BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 18 }, box)
@@ -970,9 +989,17 @@ function UI.primaryAction(page, startText, stopText, desc, cb)
         tw(badge, TI_SWITCH, { BackgroundColor3 = active and C.accent or C.emerald })
     end
     function api.IsActive() return active end
-    bindTap(hit, function() if cb then cb(not active) end end, function(down)
+    bindTap(hit, function() if cb then cb(not active) end; notifyAutoSave() end, function(down)
         tw(f, TI_FAST, { BackgroundTransparency = down and 0.18 or 0 })
     end)
+    register(page, startText, {
+        Get = api.IsActive,
+        Set = function(v)
+            local on = v and true or false
+            api.SetActive(on)
+            if cb then cb(on) end
+        end,
+    }, "action")
     return api
 end
 
@@ -1011,7 +1038,7 @@ function UI.segmented(page, title, options, default, cb)
             end
         end
     end
-    function api.Set(opt) current = opt; paint(false); if cb then cb(opt) end end
+    function api.Set(opt) current = opt; paint(false); if cb then cb(opt) end; notifyAutoSave() end
     function api.Get() return current end
 
     for i, opt in ipairs(options) do
@@ -1089,7 +1116,7 @@ function UI.toggle(page, title, desc, default, cb)
             tw(kStroke, TI_SWITCH, { Color = ksCol, Transparency = state and 0.1 or 0.25 })
         end
     end
-    function api.Set(v) state = v and true or false; paint(false); if cb then cb(state) end end
+    function api.Set(v) state = v and true or false; paint(false); if cb then cb(state) end; notifyAutoSave() end
     function api.Get() return state end
     bindTap(hit, function() api.Set(not state) end, function(down)
         tw(f, TI_FAST, { BackgroundColor3 = down and C.cardPress or C.card })
@@ -1102,7 +1129,7 @@ function UI.toggle(page, title, desc, default, cb)
             UI._pendingDefaults[#UI._pendingDefaults + 1] = { key = page.Name .. "/" .. title, api = api, cb = cb }
         end
     end
-    register(page, title, api)
+    register(page, title, api, "action")
     return api
 end
 
@@ -1149,7 +1176,7 @@ function UI.chipRow(page, title, desc, items)
                 tw(cStroke, TI_SWITCH, { Color = sc, Transparency = st })
             end
         end
-        function api.Set(v) state = v and true or false; paint(false); if item.cb then item.cb(state) end end
+        function api.Set(v) state = v and true or false; paint(false); if item.cb then item.cb(state) end; notifyAutoSave() end
         function api.Get() return state end
         bindTap(chip, function() api.Set(not state) end, function(down)
             tw(chip, TI_FAST, { BackgroundColor3 = down and C.controlHot or (state and C.accentSoft or C.control) })
@@ -1203,6 +1230,7 @@ function UI.slider(page, title, desc, min, max, default, cb)
         thumb.Position = UDim2.new(a, 0, 0.5, 0)
         val.Text = tostring(value)
         if cb then cb(value) end
+        notifyAutoSave()
     end
     function api.Get() return value end
 
@@ -1241,7 +1269,7 @@ function UI.slider(page, title, desc, min, max, default, cb)
     return api
 end
 
-function UI.dropdown(page, title, desc, options, cb)
+function UI.dropdown(page, title, desc, options, cb, opts)
     local ROW, ITEM, GAP, PAD = 40, 26, 3, 5
     local visCount = math.min(#options, 5)
     local listH = visCount * ITEM + math.max(0, visCount - 1) * GAP + PAD * 2
@@ -1299,6 +1327,7 @@ function UI.dropdown(page, title, desc, options, cb)
         btn.Text = tostring(opt) .. (list.Visible and "  ▴" or "  ▾")
         paintSelected()
         if cb then cb(opt) end
+        notifyAutoSave()
     end
     for _, opt in ipairs(options) do
         local o = new("TextButton", {
@@ -1318,7 +1347,7 @@ function UI.dropdown(page, title, desc, options, cb)
     bindTap(btn, function() setOpen(not list.Visible) end, function(down)
         tw(pill, TI_FAST, { BackgroundColor3 = down and C.controlHot or C.control })
     end)
-    register(page, title, api)
+    if not (opts and opts.noSave) then register(page, title, api, "setting") end
     return api
 end
 
@@ -1353,7 +1382,7 @@ function UI.stat(page, label)
     return v
 end
 
-function UI.textbox(page, placeholder, cb)
+function UI.textbox(page, placeholder, cb, opts)
     local f = new("Frame", {
         BackgroundColor3 = C.card, BorderSizePixel = 0,
         Size = UDim2.new(1, 0, 0, 36),
@@ -1369,14 +1398,27 @@ function UI.textbox(page, placeholder, cb)
     corner(box, 6)
     local bStroke = stroke(box, C.border, 1, 0.3)
     new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, box)
+    local function onLost(enter)
+        if cb then cb(box.Text, enter) end
+        if not (opts and opts.noSave) then notifyAutoSave() end
+    end
     if UI._core then
         UI._core.track(box.Focused:Connect(function() tw(bStroke, TI_FAST, { Color = C.accent, Transparency = 0.05 }) end))
         UI._core.track(box.FocusLost:Connect(function(enter)
             tw(bStroke, TI_FAST, { Color = C.border, Transparency = 0.3 })
-            if cb then cb(box.Text, enter) end
+            onLost(enter)
         end))
     else
-        box.FocusLost:Connect(function(enter) if cb then cb(box.Text, enter) end end)
+        box.FocusLost:Connect(onLost)
+    end
+    if not (opts and opts.noSave) then
+        register(page, placeholder, {
+            Get = function() return box.Text end,
+            Set = function(v)
+                box.Text = tostring(v or "")
+                if cb then cb(box.Text, false) end
+            end,
+        }, "setting")
     end
     return box
 end

@@ -225,6 +225,10 @@ function Core.enemyParts(entry)
 end
 
 local CONFIG_FILE = "BF_config.json"
+Core._activeConfig = "default"
+Core._configReady = false
+Core._loadingConfig = false
+Core._saveGen = 0
 function Core.gatherConfig()
     local t = {}
     local ui = Core.modules.ui
@@ -239,9 +243,38 @@ end
 function Core.applyConfig(data)
     local ui = Core.modules.ui
     if not (ui and ui._controls) then return end
+    local prev = Core._loadingConfig
+    Core._loadingConfig = true
+    local deferred = {}
     for key, v in pairs(data or {}) do
         local c = ui._controls[key]
-        if c then pcall(c.set, v) end
+        if c then
+            if c.kind == "action" then
+                deferred[#deferred + 1] = { c = c, v = v }
+            else
+                pcall(c.set, v)
+            end
+        end
+    end
+    for i = 1, #deferred do
+        local item = deferred[i]
+        pcall(item.c.set, item.v)
+    end
+    Core._loadingConfig = prev
+end
+function Core.queueAutoSave()
+    if not Core._configReady or Core._loadingConfig or not writefile then return end
+    Core._saveGen = (Core._saveGen or 0) + 1
+    local gen = Core._saveGen
+    local name = (Core._activeConfig and Core._activeConfig ~= "") and Core._activeConfig or "default"
+    if task and task.delay then
+        task.delay(0.6, function()
+            if Core._saveGen == gen and Core._configReady then
+                Core.saveNamedConfig(name)
+            end
+        end)
+    else
+        Core.saveNamedConfig(name)
     end
 end
 function Core.saveConfig(file)
@@ -278,6 +311,7 @@ function Core.listConfigs()
 end
 function Core.saveNamedConfig(name)
     if not writefile or not name or name == "" then return false end
+    Core._activeConfig = name
     local ok, s = pcall(function() return HttpService:JSONEncode(Core.gatherConfig()) end)
     if not ok then return false end
     local wok = pcall(writefile, cfgFile(name), s)
@@ -290,6 +324,7 @@ function Core.loadNamedConfig(name)
     if not (pcall(isfile, f) and isfile(f)) then return false end
     local rok, data = pcall(function() return HttpService:JSONDecode(readfile(f)) end)
     if rok and type(data) == "table" then
+        Core._activeConfig = name
         Core.applyConfig(data)
         if writefile then pcall(writefile, LAST_FILE, name) end
         return true
@@ -298,10 +333,12 @@ function Core.loadNamedConfig(name)
 end
 function Core.loadLastConfig()
     if not (isfile and readfile) then return false end
-    if not (pcall(isfile, LAST_FILE) and isfile(LAST_FILE)) then return false end
-    local ok, name = pcall(readfile, LAST_FILE)
-    if ok and name and name ~= "" then return Core.loadNamedConfig(name) end
-    return false
+    if pcall(isfile, LAST_FILE) and isfile(LAST_FILE) then
+        local ok, name = pcall(readfile, LAST_FILE)
+        if ok and name and name ~= "" and Core.loadNamedConfig(name) then return true end
+    end
+    if Core.loadNamedConfig("default") then return true end
+    return Core.loadConfig(CONFIG_FILE)
 end
 
 function Core.unload()
@@ -317,6 +354,7 @@ function Core.unload()
     Core._conns, Core._threads, Core._threadSet, Core._cleanups, Core.modules = {}, {}, {}, {}, {}
     Core._charParts, Core._charPartsInit = {}, false
     Core._enemies, Core._enemiesByModel, Core._enemiesInit, _enemyFolder = {}, {}, false, nil
+    Core._configReady, Core._loadingConfig = false, false
     Core.info("unloaded")
 end
 
@@ -421,11 +459,12 @@ local function findScroller(inst)
     return nil
 end
 
-local function register(page, title, api)
+local function register(page, title, api, kind)
     if page and title and api and api.Get and api.Set then
         local key = page.Name .. "/" .. title
         local origSet = api.Set
         UI._controls[key] = {
+            kind = kind or "setting",
             get = api.Get,
             set = function(v)
                 UI._loadedKeys[key] = true
@@ -433,6 +472,9 @@ local function register(page, title, api)
             end,
         }
     end
+end
+local function notifyAutoSave()
+    if UI._core and UI._core.queueAutoSave then UI._core.queueAutoSave() end
 end
 
 function UI.flushDefaults()
@@ -593,6 +635,21 @@ local function buildTabIcon(parent, name, color)
         local fold = new("Frame", { Size = UDim2.fromOffset(8, 2), Position = UDim2.fromOffset(2, 9), BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 18 }, box)
         corner(topWing, 1); corner(botWing, 1); corner(fold, 1)
         addBg(topWing); addBg(botWing); addBg(fold)
+    elseif n == "farm other" then
+        local outer = new("Frame", { Size = UDim2.fromOffset(14, 14), Position = UDim2.fromOffset(2, 2), BackgroundTransparency = 1 }, box)
+        corner(outer, 7); addStroke(stroke(outer, color, 1.4, 0))
+        local dot = new("Frame", { Size = UDim2.fromOffset(4, 4), Position = UDim2.fromOffset(7, 7), BackgroundColor3 = color, BorderSizePixel = 0 }, box)
+        corner(dot, 2); addBg(dot)
+        local top = new("Frame", { Size = UDim2.fromOffset(2, 4), Position = UDim2.fromOffset(8, 0), BackgroundColor3 = color, BorderSizePixel = 0 }, box)
+        local bot = new("Frame", { Size = UDim2.fromOffset(2, 4), Position = UDim2.fromOffset(8, 14), BackgroundColor3 = color, BorderSizePixel = 0 }, box)
+        addBg(top); addBg(bot)
+    elseif n == "items" then
+        local bag = new("Frame", { Size = UDim2.fromOffset(12, 11), Position = UDim2.fromOffset(3, 5), BackgroundTransparency = 1 }, box)
+        corner(bag, 3); addStroke(stroke(bag, color, 1.4, 0))
+        local strap = new("Frame", { Size = UDim2.fromOffset(6, 4), Position = UDim2.fromOffset(6, 2), BackgroundTransparency = 1 }, box)
+        corner(strap, 2); addStroke(stroke(strap, color, 1.3, 0))
+        local clasp = new("Frame", { Size = UDim2.fromOffset(4, 2), Position = UDim2.fromOffset(7, 10), BackgroundColor3 = color, BorderSizePixel = 0 }, box)
+        corner(clasp, 1); addBg(clasp)
     elseif n == "shop" then
         local handle = new("Frame", { Size = UDim2.fromOffset(5, 2), Position = UDim2.fromOffset(0, 3), BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 18 }, box)
         local stem = new("Frame", { Size = UDim2.fromOffset(2, 8), Position = UDim2.fromOffset(4, 4), BackgroundColor3 = color, BorderSizePixel = 0, Rotation = -10 }, box)
@@ -1293,9 +1350,17 @@ function UI.primaryAction(page, startText, stopText, desc, cb)
         tw(badge, TI_SWITCH, { BackgroundColor3 = active and C.accent or C.emerald })
     end
     function api.IsActive() return active end
-    bindTap(hit, function() if cb then cb(not active) end end, function(down)
+    bindTap(hit, function() if cb then cb(not active) end; notifyAutoSave() end, function(down)
         tw(f, TI_FAST, { BackgroundTransparency = down and 0.18 or 0 })
     end)
+    register(page, startText, {
+        Get = api.IsActive,
+        Set = function(v)
+            local on = v and true or false
+            api.SetActive(on)
+            if cb then cb(on) end
+        end,
+    }, "action")
     return api
 end
 
@@ -1334,7 +1399,7 @@ function UI.segmented(page, title, options, default, cb)
             end
         end
     end
-    function api.Set(opt) current = opt; paint(false); if cb then cb(opt) end end
+    function api.Set(opt) current = opt; paint(false); if cb then cb(opt) end; notifyAutoSave() end
     function api.Get() return current end
 
     for i, opt in ipairs(options) do
@@ -1412,7 +1477,7 @@ function UI.toggle(page, title, desc, default, cb)
             tw(kStroke, TI_SWITCH, { Color = ksCol, Transparency = state and 0.1 or 0.25 })
         end
     end
-    function api.Set(v) state = v and true or false; paint(false); if cb then cb(state) end end
+    function api.Set(v) state = v and true or false; paint(false); if cb then cb(state) end; notifyAutoSave() end
     function api.Get() return state end
     bindTap(hit, function() api.Set(not state) end, function(down)
         tw(f, TI_FAST, { BackgroundColor3 = down and C.cardPress or C.card })
@@ -1425,7 +1490,7 @@ function UI.toggle(page, title, desc, default, cb)
             UI._pendingDefaults[#UI._pendingDefaults + 1] = { key = page.Name .. "/" .. title, api = api, cb = cb }
         end
     end
-    register(page, title, api)
+    register(page, title, api, "action")
     return api
 end
 
@@ -1472,7 +1537,7 @@ function UI.chipRow(page, title, desc, items)
                 tw(cStroke, TI_SWITCH, { Color = sc, Transparency = st })
             end
         end
-        function api.Set(v) state = v and true or false; paint(false); if item.cb then item.cb(state) end end
+        function api.Set(v) state = v and true or false; paint(false); if item.cb then item.cb(state) end; notifyAutoSave() end
         function api.Get() return state end
         bindTap(chip, function() api.Set(not state) end, function(down)
             tw(chip, TI_FAST, { BackgroundColor3 = down and C.controlHot or (state and C.accentSoft or C.control) })
@@ -1526,6 +1591,7 @@ function UI.slider(page, title, desc, min, max, default, cb)
         thumb.Position = UDim2.new(a, 0, 0.5, 0)
         val.Text = tostring(value)
         if cb then cb(value) end
+        notifyAutoSave()
     end
     function api.Get() return value end
 
@@ -1564,7 +1630,7 @@ function UI.slider(page, title, desc, min, max, default, cb)
     return api
 end
 
-function UI.dropdown(page, title, desc, options, cb)
+function UI.dropdown(page, title, desc, options, cb, opts)
     local ROW, ITEM, GAP, PAD = 40, 26, 3, 5
     local visCount = math.min(#options, 5)
     local listH = visCount * ITEM + math.max(0, visCount - 1) * GAP + PAD * 2
@@ -1622,6 +1688,7 @@ function UI.dropdown(page, title, desc, options, cb)
         btn.Text = tostring(opt) .. (list.Visible and "  ▴" or "  ▾")
         paintSelected()
         if cb then cb(opt) end
+        notifyAutoSave()
     end
     for _, opt in ipairs(options) do
         local o = new("TextButton", {
@@ -1641,7 +1708,7 @@ function UI.dropdown(page, title, desc, options, cb)
     bindTap(btn, function() setOpen(not list.Visible) end, function(down)
         tw(pill, TI_FAST, { BackgroundColor3 = down and C.controlHot or C.control })
     end)
-    register(page, title, api)
+    if not (opts and opts.noSave) then register(page, title, api, "setting") end
     return api
 end
 
@@ -1675,7 +1742,7 @@ function UI.stat(page, label)
     return v
 end
 
-function UI.textbox(page, placeholder, cb)
+function UI.textbox(page, placeholder, cb, opts)
     local f = new("Frame", {
         BackgroundColor3 = C.card, BorderSizePixel = 0,
         Size = UDim2.new(1, 0, 0, 36),
@@ -1691,14 +1758,27 @@ function UI.textbox(page, placeholder, cb)
     corner(box, 6)
     local bStroke = stroke(box, C.border, 1, 0.3)
     new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, box)
+    local function onLost(enter)
+        if cb then cb(box.Text, enter) end
+        if not (opts and opts.noSave) then notifyAutoSave() end
+    end
     if UI._core then
         UI._core.track(box.Focused:Connect(function() tw(bStroke, TI_FAST, { Color = C.accent, Transparency = 0.05 }) end))
         UI._core.track(box.FocusLost:Connect(function(enter)
             tw(bStroke, TI_FAST, { Color = C.border, Transparency = 0.3 })
-            if cb then cb(box.Text, enter) end
+            onLost(enter)
         end))
     else
-        box.FocusLost:Connect(function(enter) if cb then cb(box.Text, enter) end end)
+        box.FocusLost:Connect(onLost)
+    end
+    if not (opts and opts.noSave) then
+        register(page, placeholder, {
+            Get = function() return box.Text end,
+            Set = function(v)
+                box.Text = tostring(v or "")
+                if cb then cb(box.Text, false) end
+            end,
+        }, "setting")
     end
     return box
 end
@@ -2008,6 +2088,39 @@ function M.setAutoSecondSea(on)
 end
 
 M.thirdSea = { level = 1500 }
+function M.travelMain()
+    local c = commF()
+    if not c then if M._ui then M._ui.notify("Remote missing") end return end
+    local ok, res = pcall(function() return c:InvokeServer("TravelMain") end)
+    if M._core then M._core.info("TravelMain", "ok=" .. tostring(ok), tostring(res)) end
+    if M._ui then M._ui.notify(ok and "Traveling to First Sea..." or "TravelMain failed") end
+end
+function M.portal(pos)
+    local c = commF()
+    if not c then if M._ui then M._ui.notify("Remote missing") end return false end
+    M.autoCancel()
+    local ok, res = pcall(function() return c:InvokeServer("requestEntrance", pos) end)
+    if M._core then M._core.info("requestEntrance", tostring(pos), "ok=" .. tostring(ok), tostring(res)) end
+    return ok
+end
+M.portals = {
+    Sea1 = {
+        { "Sky Island 2", Vector3.new(-4607.82275, 872.54248, -1667.55688) },
+        { "Upper Skylands", Vector3.new(-7894.61768, 5547.14160, -380.29120) },
+        { "Underwater City", Vector3.new(61163.85156, 11.67969, 1819.78418) },
+    },
+    Sea2 = {
+        { "Cursed Ship", Vector3.new(923.21252, 126.97601, 32852.83203) },
+        { "Flaming (Inside)", Vector3.new(2285, 15, 905) },
+        { "Flaming (Outside)", Vector3.new(-6508.55811, 5000.03500, -132.83954) },
+    },
+    Sea3 = {
+        { "Castle on the Sea", Vector3.new(-5097.93164, 316.44702, -3142.66602) },
+        { "Floating Mansion", Vector3.new(-12471.16992, 374.94025, -7551.67773) },
+        { "Hydra Arena", Vector3.new(5661.53223, 1013.09076, -334.96500) },
+        { "Temple of Time", Vector3.new(28310.0234, 14895.1123, 109.45674) },
+    },
+}
 function M.setAutoThirdSea(on)
     M.autoCancel()
     M._sea3On = on
@@ -2083,7 +2196,7 @@ function M.init(Core, UI)
     goList("Sea3", "ISLANDS", "Island 3", "Fly to an island", M.islands3)
     goList("Sea3", "BOSSES", "Boss 3", "Fly to a boss", M.bosses3)
 
-    local seaGroup = UI.group(page, "Sea1,Sea2")
+    local seaGroup = UI.group(page, "Sea1,Sea2,Sea3")
     UI.section(seaGroup, "SEA TRAVEL")
     M._seaToggle = UI.toggle(seaGroup, "Auto Second Sea",
         "Fly to the Experienced Captain and sail to Sea 2 (requires Lv 700)", false,
@@ -2094,11 +2207,25 @@ function M.init(Core, UI)
     M._sea3Toggle = UI.toggle(seaGroup, "Auto Third Sea",
         "Sail from Sea 2 to Sea 3 via Mr. Captain (requires Lv 1500)", false,
         function(s) M.setAutoThirdSea(s) end)
+    UI.button(seaGroup, "Go to First Sea", "Return to Sea 1 (TravelMain)", function() M.travelMain() end)
+
+    for _, sea in ipairs({ "Sea1", "Sea2", "Sea3" }) do
+        local list = M.portals[sea]
+        if list and #list > 0 then
+            local pg = UI.group(page, sea)
+            UI.section(pg, "INSTANT PORTALS")
+            for _, p in ipairs(list) do
+                UI.button(pg, p[1], "Instant portal teleport", function()
+                    UI.notify(M.portal(p[2]) and ("Portal: " .. p[1]) or "Portal failed")
+                end)
+            end
+        end
+    end
 
     UI.section(page, "WAYPOINTS")
     local function addBtn(w) UI.button(page, "Go: " .. w.name, "Saved waypoint", function() M.go(w.pos) end) end
     for _, w in ipairs(M.waypoints) do addBtn(w) end
-    local nameBox = UI.textbox(page, "New waypoint name...")
+    local nameBox = UI.textbox(page, "New waypoint name...", nil, { noSave = true })
     UI.button(page, "Save current position", "Store your position as a waypoint", function()
         local hrp = M.hrp()
         if not hrp then UI.notify("No character"); return end
@@ -2144,9 +2271,11 @@ M.SPEEDS = {
 M.config = {
     range = 120, delay = 0.15,
     targetPlayers = true, playerRange = 60,
-    fast = false, fastMode = "Medium",
+    fast = true, fastMode = "Fast",
     auraRange = 60, losCheck = true,
-    aimSmooth = 0.15,
+    aimSmooth = 0.15, aimPredict = true, aimPredictScale = 0.14, aimFov = 180,
+    comboCycle = false, comboDelay = 0.35,
+    orbit = false, orbitRadius = 10, orbitSpeed = 4,
     clickInterval = 0.25,
     keys = { Z = true, X = true, C = false, V = false, F = false },
     followDist = 6, attack1v1 = false,
@@ -2679,10 +2808,55 @@ function M.setBounty(on)
     end)
 end
 
+function M.nearestPlayerInFov(range, fovPx)
+    local h, cam = M.hrp(), workspace.CurrentCamera
+    if not (h and cam) then return M.nearestPlayer(range) end
+    local center = cam.ViewportSize * 0.5
+    local best, bestD
+    for _, p in ipairs(Players:GetPlayers()) do
+        local ch = p ~= LP and p.Character
+        local ph = ch and ch:FindFirstChild("HumanoidRootPart")
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if ph and hum and hum.Health > 0 then
+            local wd = (ph.Position - h.Position).Magnitude
+            if not range or wd <= range then
+                local sp, onScreen = cam:WorldToViewportPoint(ph.Position)
+                if onScreen then
+                    local sd = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                    if sd <= fovPx and (not bestD or sd < bestD) then best, bestD = ch, sd end
+                end
+            end
+        end
+    end
+    return best
+end
+
+function M.setComboCycle(on)
+    M.config.comboCycle = on and true or false
+    if not M._core then return end
+    if not M.config.comboCycle then
+        M._core.cancelTask("combat.combo")
+        return
+    end
+    local order = { "Melee", "Sword", "Fruit" }
+    local step = 1
+    M._core.schedule("combat.combo", function() return math.max(M.config.comboDelay or 0.35, 0.15) end, function()
+        local farm = M._core.modules.farm
+        if farm and farm.equipWeapon then farm.equipWeapon(order[step]) end
+        for _, k in ipairs({ "Z", "X", "C", "V", "F" }) do
+            if not M.config.comboCycle then break end
+            if M.config.keys[k] then M.pressKey(k) end
+        end
+        step = (step % #order) + 1
+    end)
+end
+
 function M.stop()
     M._mobAuto, M._playerAuto, M._aura, M._autoClick, M._follow, M._capturing = false, false, false, false, false, false
-    M._bountyOn, M._noStunOn = false, false
+    M._bountyOn, M._noStunOn, M.config.comboCycle, M.config.orbit = false, false, false, false
     M.config.aim, M.config.spectate = false, false
+    if M._core then M._core.cancelTask("combat.combo") end
+    if M._orbitConn then pcall(function() M._orbitConn:Disconnect() end); M._orbitConn = nil end
     if genv.__BF_CAPTURE_STATE and genv.__BF_CAPTURE_STATE.mod == M then
         genv.__BF_CAPTURE_STATE.active = false
     end
@@ -2713,10 +2887,14 @@ function M.init(Core, UI)
             local cam = workspace.CurrentCamera
             if not cam then return end
             if M.config.aim then
-                local ch = M.nearestPlayer()
+                local ch = M.nearestPlayerInFov(400, M.config.aimFov or 180)
                 local ph = ch and ch:FindFirstChild("HumanoidRootPart")
                 if ph then
-                    cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, ph.Position), M.config.aimSmooth)
+                    local aimPos = ph.Position
+                    if M.config.aimPredict then
+                        aimPos = aimPos + ph.AssemblyLinearVelocity * (M.config.aimPredictScale or 0.14)
+                    end
+                    cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, aimPos), M.config.aimSmooth)
                 end
             end
             if M.config.spectate then
@@ -2731,10 +2909,36 @@ function M.init(Core, UI)
         end)
     end
     M._syncCamConn = syncCamConn
+    local orbitAngle = 0
+    local function syncOrbitConn()
+        if not M.config.orbit then
+            if M._orbitConn then pcall(function() M._orbitConn:Disconnect() end); M._orbitConn = nil end
+            return
+        end
+        if M._orbitConn then return end
+        M._orbitConn = RunService.Heartbeat:Connect(function(dt)
+            if not M.config.orbit then
+                if M._orbitConn then pcall(function() M._orbitConn:Disconnect() end); M._orbitConn = nil end
+                return
+            end
+            local h = M.hrp()
+            local ch = M.nearestPlayer(120)
+            local ph = ch and ch:FindFirstChild("HumanoidRootPart")
+            if h and ph then
+                orbitAngle = orbitAngle + dt * (M.config.orbitSpeed or 4)
+                local r = M.config.orbitRadius or 10
+                local p = ph.Position + Vector3.new(math.cos(orbitAngle) * r, 3, math.sin(orbitAngle) * r)
+                h.CFrame = CFrame.lookAt(p, ph.Position)
+            end
+        end)
+    end
+    M._syncOrbitConn = syncOrbitConn
     Core.onCleanup(function()
         if M._camConn then pcall(function() M._camConn:Disconnect() end); M._camConn = nil end
+        if M._orbitConn then pcall(function() M._orbitConn:Disconnect() end); M._orbitConn = nil end
     end)
     syncCamConn()
+    syncOrbitConn()
 
     local page = UI.page("Combat")
     UI.section(page, "ATTACK & SPEED")
@@ -2742,7 +2946,7 @@ function M.init(Core, UI)
         M.config.fastMode = mode
         M.config.fast = (mode == "Fast" or mode == "Super Fast")
     end)
-    UI.toggle(page, "Auto attack (mobs)", "Attack the nearest mob (supports Fruit M1)", false, function(s) M.setMobAuto(s) end)
+    UI.toggle(page, "Auto attack (mobs)", "Attack the nearest mob (supports Fruit M1)", true, function(s) M.setMobAuto(s) end)
     UI.slider(page, "Attack range", "Mob detection radius", 1, 300, M.config.range, function(v) M.config.range = v end)
 
     UI.section(page, "KILL AURA")
@@ -2769,8 +2973,16 @@ function M.init(Core, UI)
     UI.toggle(pvp, "Auto attack players", "Attack nearby players", false, function(s) M.setPlayerAuto(s) end)
     UI.slider(pvp, "Player range", "Player detection radius", 10, 200, M.config.playerRange, function(v) M.config.playerRange = v end)
     UI.toggle(pvp, "Attack players while farming", "Hit nearby players during auto-farm too", M.config.targetPlayers, function(s) M.config.targetPlayers = s end)
-    UI.toggle(pvp, "Aimbot", "Lock camera on the nearest player", false, function(s) M.config.aim = s; if M._syncCamConn then M._syncCamConn() end end)
+    UI.toggle(pvp, "Aimbot", "Lock camera on the nearest player in FOV", false, function(s) M.config.aim = s; if M._syncCamConn then M._syncCamConn() end end)
+    UI.toggle(pvp, "Aimbot prediction", "Lead moving targets by velocity", M.config.aimPredict, function(s) M.config.aimPredict = s end)
+    UI.slider(pvp, "Aim FOV", "Screen-space lock radius (px)", 40, 500, M.config.aimFov, function(v) M.config.aimFov = v end)
+    UI.slider(pvp, "Prediction x100", "Velocity lead factor (0.00 - 0.40)", 0, 40, math.floor(M.config.aimPredictScale * 100), function(v) M.config.aimPredictScale = v / 100 end)
     UI.slider(pvp, "Smoothness", "Lower = smoother", 3, 100, math.floor(M.config.aimSmooth * 100), function(v) M.config.aimSmooth = v / 100 end)
+    UI.toggle(pvp, "Pro Combo Cycle", "Rotate Melee -> Sword -> Fruit with enabled skill keys", false, function(s) M.setComboCycle(s) end)
+    UI.slider(pvp, "Combo delay (ms)", "Delay between weapon switches", 150, 1200, math.floor(M.config.comboDelay * 1000), function(v) M.config.comboDelay = v / 1000 end)
+    UI.toggle(pvp, "Orbit target", "Strafe in a circle around nearest player", false, function(s) M.config.orbit = s; if M._syncOrbitConn then M._syncOrbitConn() end end)
+    UI.slider(pvp, "Orbit radius", "Distance around target", 5, 30, M.config.orbitRadius, function(v) M.config.orbitRadius = v end)
+    UI.slider(pvp, "Orbit speed", "Angular speed", 1, 12, M.config.orbitSpeed, function(v) M.config.orbitSpeed = v end)
     UI.toggle(pvp, "Follow nearest", "Teleport onto the nearest player", false, function(s) M.setFollow(s) end)
     UI.toggle(pvp, "1v1 (attack target)", "Attack the followed player", false, function(s) M.config.attack1v1 = s end)
     UI.toggle(pvp, "Spectate nearest", "Camera on the nearest player", false, function(s) M.config.spectate = s; if M._syncCamConn then M._syncCamConn() end end)
@@ -3874,6 +4086,20 @@ function M.init(Core, UI)
 
     UI.section(page, "UTILITY")
     UI.toggle(page, "Anti-AFK", "Prevent the 20-min idle kick (on by default)", true, function(s) M.setAntiAfk(s) end)
+    M.config.team = M.config.team or "Pirates"
+    UI.segmented(page, "Team", { "Pirates", "Marines" }, M.config.team, function(t) M.config.team = t end)
+    UI.button(page, "Join selected team", "Switch team (SetTeam)", function()
+        local r = remotes(); local cf = r and r:FindFirstChild("CommF_")
+        if not cf then UI.notify("Remote missing"); return end
+        local ok = pcall(function() return cf:InvokeServer("SetTeam", M.config.team) end)
+        UI.notify(ok and ("Joined: " .. M.config.team) or "SetTeam failed")
+    end)
+    UI.button(page, "Enable PvP", "Turn PvP on (EnablePvp)", function()
+        local r = remotes(); local cf = r and r:FindFirstChild("CommF_")
+        if not cf then UI.notify("Remote missing"); return end
+        local ok = pcall(function() return cf:InvokeServer("EnablePvp") end)
+        UI.notify(ok and "PvP enabled" or "EnablePvp failed")
+    end)
 
     Core.track(Players.PlayerRemoving:Connect(function(p)
         local e = M._esp[p]
@@ -4486,15 +4712,17 @@ local function commF()
     return _commF
 end
 
-function M.buy(action, arg)
+function M.buy(action, ...)
     local c = commF()
     if not c then return end
+    local args = table.pack(...)
     local ok, res = pcall(function()
-        if arg ~= nil then return c:InvokeServer(action, arg) else return c:InvokeServer(action) end
+        return c:InvokeServer(action, table.unpack(args, 1, args.n))
     end)
-    if M._core then M._core.info("Shop", action, tostring(arg), "ok=" .. tostring(ok), "res=" .. tostring(res)) end
+    local label = args.n > 0 and tostring(args[1]) or action
+    if M._core then M._core.info("Shop", action, label, "ok=" .. tostring(ok), "res=" .. tostring(res)) end
     if M._ui then
-        M._ui.notify(ok and ("Buy " .. tostring(arg or action) .. " (res " .. tostring(res) .. ")") or "Shop error")
+        M._ui.notify(ok and (label .. " (res " .. tostring(res) .. ")") or "Shop error")
     end
 end
 
@@ -4618,6 +4846,34 @@ function M.setRengoku(on)
     end)
 end
 
+M._colorOn = false
+M._busoStage = 0
+M._boatWant = "Dinghy"
+M.boats = { "Dinghy", "Sloop", "Brigade", "Lantern", "Enforcer", "Beast Hunter" }
+
+function M.setAutoColor(on)
+    M._colorOn = on and true or false
+    if not M._core then return end
+    if on then
+        M._core.schedule("shop.colors", 10, function()
+            local c = commF(); if not c then return end
+            local ok, res = pcall(function() return c:InvokeServer("ColorsDealer", "2") end)
+            if ok and res == 1 and M._ui then M._ui.notify("Bought Haki Color!") end
+        end)
+    else
+        M._core.cancelTask("shop.colors")
+    end
+end
+
+function M.stop()
+    M._legendaryOn, M._rengokuOn, M._colorOn = false, false, false
+    if M._core then
+        M._core.cancelTask("shop.legendary")
+        M._core.cancelTask("shop.rengoku")
+        M._core.cancelTask("shop.colors")
+    end
+end
+
 function M.init(Core, UI)
     M._core, M._ui = Core, UI
 
@@ -4662,16 +4918,70 @@ function M.init(Core, UI)
     local shopPage = UI.page("Shop")
     if shopPage then
         buildShop(UI.group(shopPage, "Sea1"), { swords = M.swords, guns = M.guns, styles = M.styles, haki = M.haki, items = M.items })
+        buildShop(UI.group(shopPage, "Sea2"), M.sea2)
+        buildShop(UI.group(shopPage, "Sea3"), M.sea3)
 
-        local shop2 = UI.group(shopPage, "Sea2")
-        buildShop(shop2, M.sea2)
-        UI.section(shop2, "SPECIAL SWORDS")
-        M._rengokuToggle = UI.toggle(shop2, "Auto Rengoku", "Go to the Ice Castle chest and open it (auto-off when done)", false, function(s) M.setRengoku(s) end)
+        UI.section(shopPage, "HAKI STAGES & BOATS")
+        UI.button(shopPage, "Buy Observation (Ken)", "KenTalk remote", function() M.buy("KenTalk", "Buy") end)
+        UI.dropdown(shopPage, "Buso stage", "Visual aura stage (0-5)", { "0", "1", "2", "3", "4", "5" }, function(s) M._busoStage = tonumber(s) or 0 end)
+        UI.button(shopPage, "Apply Buso stage", "ChangeBusoStage remote", function() M.buy("ChangeBusoStage", M._busoStage) end)
+        UI.dropdown(shopPage, "Boat", "Choose boat to purchase", M.boats, function(s) M._boatWant = s end)
+        UI.button(shopPage, "Buy Boat", "Purchase selected boat", function() M.buy("BuyBoat", M._boatWant) end)
 
-        local shop3 = UI.group(shopPage, "Sea3")
-        buildShop(shop3, M.sea3)
+        local ecto = UI.group(shopPage, "Sea2")
+        UI.section(ecto, "ECTOPLASM SHOP")
+        UI.button(ecto, "Check Ectoplasm", "Check currency/unlock", function() M.buy("Ectoplasm", "BuyCheck", 4) end)
+        UI.button(ecto, "Buy Ectoplasm Item #1", "Ectoplasm Buy 1 (e.g. Bizarre Rifle)", function() M.buy("Ectoplasm", "Buy", 1) end)
+        UI.button(ecto, "Buy Ectoplasm Item #3", "Ectoplasm Buy 3 (e.g. Midnight Blade)", function() M.buy("Ectoplasm", "Buy", 3) end)
 
-        buildLegendary(UI.group(shopPage, "Sea2,Sea3"))
+        local col = UI.group(shopPage, "Sea2,Sea3")
+        UI.section(col, "HAKI COLORS (BARISTA)")
+        UI.button(col, "Check Color Dealer", "See current Haki color on sale", function() M.buy("ColorsDealer", "1") end)
+        UI.button(col, "Buy Haki Color", "Buy the color currently on sale", function() M.buy("ColorsDealer", "2") end)
+        UI.toggle(col, "Auto Buy Haki Color", "Poll Color Dealer and buy automatically", false, function(s) M.setAutoColor(s) end)
+        UI.button(col, "Activate Pure Red", "Trigger Pure Red pad (Indra)", function() M.buy("activateColor", "Pure Red") end)
+        UI.button(col, "Activate Snow White", "Trigger Snow White pad (Indra)", function() M.buy("activateColor", "Snow White") end)
+        UI.button(col, "Activate Winter Sky", "Trigger Winter Sky pad (Indra)", function() M.buy("activateColor", "Winter Sky") end)
+    end
+
+    local itemsPage = UI.page("Items")
+    if itemsPage then
+        local items1 = UI.group(itemsPage, "Sea1")
+        UI.section(items1, "SABER QUEST")
+        UI.button(items1, "Get Cup", "ProQuestProgress GetCup", function() M.buy("ProQuestProgress", "GetCup") end)
+        UI.button(items1, "Talk Sick Man", "ProQuestProgress SickMan", function() M.buy("ProQuestProgress", "SickMan") end)
+        UI.button(items1, "Talk Rich Son", "ProQuestProgress RichSon", function() M.buy("ProQuestProgress", "RichSon") end)
+        UI.button(items1, "Place Relic", "ProQuestProgress PlaceRelic", function() M.buy("ProQuestProgress", "PlaceRelic") end)
+
+        local items2 = UI.group(itemsPage, "Sea2")
+        UI.section(items2, "SPECIAL SWORDS")
+        M._rengokuToggle = UI.toggle(items2, "Auto Rengoku", "Go to the Ice Castle chest and open it (auto-off when done)", false, function(s) M.setRengoku(s) end)
+        UI.section(items2, "BARTILO & RACES")
+        UI.button(items2, "Bartilo Quest", "Check/accept BartiloQuestProgress", function() M.buy("BartiloQuestProgress", "Bartilo") end)
+        UI.button(items2, "Race V2: Step 1 (Check)", "Alchemist 1", function() M.buy("Alchemist", "1") end)
+        UI.button(items2, "Race V2: Step 2 (Claim)", "Alchemist 2", function() M.buy("Alchemist", "2") end)
+        UI.button(items2, "Race V2: Step 3 (Buy)", "Alchemist 3", function() M.buy("Alchemist", "3") end)
+        UI.button(items2, "Buy Cyborg Race", "CyborgTrainer Buy", function() M.buy("CyborgTrainer", "Buy") end)
+
+        local items3 = UI.group(itemsPage, "Sea3")
+        UI.section(items3, "CITIZEN & RAINBOW HAKI")
+        UI.button(items3, "Check Citizen Quest", "CitizenQuestProgress (Musketeer Hat)", function() M.buy("CitizenQuestProgress") end)
+        UI.button(items3, "Start/Claim Citizen", "CitizenQuestProgress Citizen", function() M.buy("CitizenQuestProgress", "Citizen") end)
+        UI.button(items3, "Rainbow Haki (Horned Man)", "HornedMan Bet", function() M.buy("HornedMan", "Bet") end)
+
+        UI.section(items3, "SOUL GUITAR")
+        UI.button(items3, "Check Guitar Puzzle", "GuitarPuzzleProgress Check", function() M.buy("GuitarPuzzleProgress", "Check") end)
+        UI.button(items3, "Finish Ghost Step", "GuitarPuzzleProgress Ghost", function() M.buy("GuitarPuzzleProgress", "Ghost", true) end)
+        UI.button(items3, "Buy Soul Guitar", "soulGuitarBuy", function() M.buy("soulGuitarBuy", true) end)
+        UI.button(items3, "Gravestone Event", "gravestoneEvent (2, true)", function() M.buy("gravestoneEvent", 2, true) end)
+
+        UI.section(items3, "CURSED DUAL KATANA (CDK)")
+        UI.button(items3, "CDK: Check Evil Progress", "CDKQuest Progress Evil", function() M.buy("CDKQuest", "Progress", "Evil") end)
+        UI.button(items3, "CDK: Check Good Progress", "CDKQuest Progress Good", function() M.buy("CDKQuest", "Progress", "Good") end)
+        UI.button(items3, "CDK: Start Evil Trial", "CDKQuest StartTrial Evil", function() M.buy("CDKQuest", "StartTrial", "Evil") end)
+        UI.button(items3, "CDK: Start Good Trial", "CDKQuest StartTrial Good", function() M.buy("CDKQuest", "StartTrial", "Good") end)
+
+        buildLegendary(UI.group(itemsPage, "Sea2,Sea3"))
     end
 
     Core.register("shop", M)
@@ -4942,16 +5252,220 @@ function M.teleportEvent()
     local ok = pcall(function() return st:InvokeServer("TeleportToEvent") end)
     if M._ui then M._ui.notify(ok and "Teleporting to event..." or "No active event") end
 end
+M.ELITE_NAMES = { "Diablo", "Deandre", "Urban" }
+M.ELITE_SET = { diablo = true, deandre = true, urban = true }
+M._eliteOn = false
+M._eliteQuestActive = false
+M._eliteStopping = false
+
+local function hasEliteQuest()
+    local ok, active = pcall(function()
+        local pg = LP:FindFirstChild("PlayerGui")
+        local main = pg and pg:FindFirstChild("Main")
+        local q = main and main:FindFirstChild("Quest")
+        if not (q and q.Visible) then return false end
+        local cont = q:FindFirstChild("Container")
+        local qTitle = cont and cont:FindFirstChild("QuestTitle")
+        local lbl = qTitle and qTitle:FindFirstChild("Title")
+        local txt = lbl and tostring(lbl.Text):lower() or ""
+        return txt:find("diablo", 1, true) ~= nil
+            or txt:find("deandre", 1, true) ~= nil
+            or txt:find("urban", 1, true) ~= nil
+    end)
+    return ok and active or false
+end
+
+local function abandonEliteQuest()
+    local shouldAbandon = M._eliteQuestActive or hasEliteQuest()
+    M._eliteQuestActive = false
+    if not shouldAbandon then return false end
+    local c = commF()
+    if not c then return false end
+    local ok, res = pcall(function() return c:InvokeServer("AbandonQuest") end)
+    if M._core then M._core.info("AbandonQuest (Elite)", "ok=" .. tostring(ok), tostring(res)) end
+    return ok
+end
+
+local function finishElite(reason, flipToggle)
+    if M._eliteStopping then return end
+    M._eliteStopping = true
+    M._eliteOn = false
+    if M._core then M._core.cancelTask("events.elite") end
+    local tp = M._core and M._core.modules.teleport
+    if tp and tp.cancel then tp.cancel() end
+    abandonEliteQuest()
+    if flipToggle and M._eliteToggle and M._eliteToggle.Get() then
+        M._eliteToggle.Set(false)
+    end
+    if reason and M._ui then M._ui.notify(reason) end
+    M._eliteStopping = false
+end
+
+function M.findElite()
+    if M._core and M._core.getEnemies then
+        local entries = M._core.getEnemies()
+        for i = 1, #entries do
+            local e = entries[i]
+            if M.ELITE_SET[e.nameLower] then
+                local hum, part = M._core.enemyParts(e)
+                if hum and hum.Health > 0 and part then return e.model, part, true end
+            end
+        end
+    else
+        local folder = workspace:FindFirstChild("Enemies")
+        if folder then
+            for _, m in ipairs(folder:GetChildren()) do
+                if M.ELITE_SET[m.Name:lower()] then
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    local part = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                    if hum and hum.Health > 0 and part then return m, part, true end
+                end
+            end
+        end
+    end
+    for _, name in ipairs(M.ELITE_NAMES) do
+        local m = RS:FindFirstChild(name)
+        if m then
+            local part = m:FindFirstChild("HumanoidRootPart") or (m:IsA("Model") and m.PrimaryPart or nil)
+            return m, part, false
+        end
+    end
+    return nil, nil, false
+end
+
+function M.setAutoElite(on)
+    if not M._core then M._eliteOn = on and true or false; return end
+    if not on then
+        if M._eliteOn or M._eliteQuestActive then
+            finishElite("Elite Hunter stopped — quest abandoned", false)
+        else
+            M._eliteOn = false
+            M._core.cancelTask("events.elite")
+        end
+        return
+    end
+    if M._eliteOn then return end
+    local tp0 = M._core.modules.teleport
+    if tp0 and tp0.autoCancel then tp0.autoCancel() end
+    M._eliteOn = true
+    M._eliteQuestActive = false
+
+    local combat0 = M._core.modules.combat
+    if combat0 and combat0.setupHitId then combat0.setupHitId() end
+
+    if not hasEliteQuest() then
+        local c = commF()
+        if c then
+            local ok = pcall(function() return c:InvokeServer("EliteHunter") end)
+            if ok and hasEliteQuest() then M._eliteQuestActive = true end
+        end
+    else
+        M._eliteQuestActive = true
+    end
+
+    local sawElite = false
+    local missingSince = nil
+    local lastClaim = os.clock()
+    M._core.schedule("events.elite", 0.25, function()
+        if not M._eliteOn then M._core.cancelTask("events.elite"); return end
+        local h = hrp()
+        local tp = M._core.modules.teleport
+        local combat = M._core.modules.combat
+        local farm = M._core.modules.farm
+        if not h then return end
+
+        local target, part, inWorld = M.findElite()
+        if not target then
+            local now = os.clock()
+            if not missingSince then missingSince = now end
+            local grace = sawElite and 1.5 or 2.5
+            if (now - missingSince) >= grace then
+                finishElite(sawElite and "Elite defeated/lost — stopped & abandoned quest" or "No Elite spawned — stopped & abandoned quest", true)
+            end
+            return
+        end
+
+        sawElite = true
+        missingSince = nil
+        if not part then return end
+
+        if not hasEliteQuest() then
+            local now = os.clock()
+            if now - lastClaim >= 3 then
+                lastClaim = now
+                local c = commF()
+                if c then
+                    local ok = pcall(function() return c:InvokeServer("EliteHunter") end)
+                    if ok and hasEliteQuest() then M._eliteQuestActive = true end
+                end
+            end
+        end
+
+        local offsetY = (farm and farm.config and farm.config.heightOffset) or 14
+        local dest = part.Position + Vector3.new(0, offsetY, 0)
+        if tp and (h.Position - dest).Magnitude > 22 then
+            tp.go(dest)
+        end
+        if inWorld and combat and (h.Position - part.Position).Magnitude <= 120 then
+            if farm and farm.equipWeapon then farm.equipWeapon(farm.config.equipType) end
+            combat.attackOnce(target)
+        end
+    end)
+end
+
 function M.eliteHunter()
     local c = commF(); if not c then return end
     local ok, v = pcall(function() return c:InvokeServer("EliteHunter") end)
     if M._core then M._core.info("EliteHunter", "ok=" .. tostring(ok), tostring(v)) end
-    if M._ui then M._ui.notify(ok and "Elite Hunter claimed" or "Elite Hunter error") end
+    if M._ui then M._ui.notify(ok and ("Elite Hunter: " .. tostring(v or "claimed")) or "Elite Hunter error") end
 end
 function M.eliteProgress()
     local c = commF(); if not c then return end
     local ok, v = pcall(function() return c:InvokeServer("EliteHunter", "Progress") end)
     if M._ui then M._ui.notify(ok and ("Elite progress: " .. tostring(v)) or "Elite Hunter error") end
+end
+M._bonesOn = false
+function M.setAutoBones(on)
+    M._bonesOn = on and true or false
+    if not M._core then return end
+    if on then
+        M._core.schedule("events.bones", 2.5, function()
+            local c = commF(); if not c then return end
+            pcall(function() return c:InvokeServer("Bones", "Buy", 1, 1) end)
+        end)
+    else
+        M._core.cancelTask("events.bones")
+    end
+end
+function M.rollBonesOnce()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("Bones", "Buy", 1, 1) end)
+    if M._ui then M._ui.notify(ok and ("Bones roll: " .. tostring(v)) or "Bones error") end
+end
+function M.checkBones()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("Bones", "Check") end)
+    if M._ui then M._ui.notify(ok and ("Bones: " .. tostring(v)) or "Bones error") end
+end
+function M.leviathanInfo()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("InfoLeviathan", "1") end)
+    if M._ui then M._ui.notify(ok and ("Leviathan: " .. tostring(v)) or "Leviathan error") end
+end
+function M.sweetChalice()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("SweetChaliceNpc") end)
+    if M._ui then M._ui.notify(ok and ("Sweet Chalice: " .. tostring(v)) or "Sweet Chalice error") end
+end
+function M.cakeKills()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("CakeScientist", "Check") end)
+    if M._ui then M._ui.notify(ok and ("Cake kills: " .. tostring(v)) or "CakeScientist error") end
+end
+function M.playerHunter()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("PlayerHunter") end)
+    if M._ui then M._ui.notify(ok and ("Player Hunter: " .. tostring(v)) or "Player Hunter error") end
 end
 function M.leviathanGate()
     local c = commF(); if not c then return end
@@ -4970,7 +5484,13 @@ function M.pullLevers()
 end
 
 function M.stop()
-    M._raidOn, M._raidClearInit = false, false
+    M._raidOn, M._raidClearInit, M._bonesOn = false, false, false
+    if M._core then M._core.cancelTask("events.bones") end
+    if M._eliteOn or M._eliteQuestActive then
+        finishElite(nil, false)
+    elseif M._core then
+        M._core.cancelTask("events.elite")
+    end
     local combat = M._core and M._core.modules.combat
     if combat then combat.setAura(false) end
     setClearing(false)
@@ -5004,6 +5524,22 @@ function M.init(Core, UI)
         function M._status(t) if M._statusLbl then M._statusLbl.Text = t end end
     end
 
+    local otherPage = UI.page("Farm Other")
+    if otherPage then
+        UI.section(otherPage, "ELITE HUNTER")
+        M._eliteToggle = UI.toggle(otherPage, "Auto Elite Hunter", "Get quest & kill Elite; auto-stop tween & abandon quest when done/lost", false, function(s) M.setAutoElite(s) end)
+        UI.button(otherPage, "Claim Elite Hunter", "Trigger the elite hunter reward/quest", function() M.eliteHunter() end)
+        UI.button(otherPage, "Elite progress", "Show elite hunter progress (30 = Yama)", function() M.eliteProgress() end)
+
+        UI.section(otherPage, "BONES & GACHA")
+        UI.toggle(otherPage, "Auto Roll Bones", "Roll Death King gacha every 2.5s", false, function(s) M.setAutoBones(s) end)
+        UI.button(otherPage, "Roll Bones Once", "Bones Buy (1, 1)", function() M.rollBonesOnce() end)
+        UI.button(otherPage, "Check Bones", "Bones Check", function() M.checkBones() end)
+
+        UI.section(otherPage, "PLAYER HUNTER")
+        UI.button(otherPage, "Take Player Hunter Quest", "Request target from PlayerHunter NPC", function() M.playerHunter() end)
+    end
+
     local page = UI.page("Sea Event")
     if page then
         UI.section(page, "SEA EVENTS")
@@ -5012,12 +5548,14 @@ function M.init(Core, UI)
         UI.button(page, "Server hop", "Rejoin the game (find another server)", function() M.serverHop() end)
 
         local endGroup = UI.group(page, "Sea2,Sea3")
-        UI.section(endGroup, "ELITE HUNTER")
-        UI.button(endGroup, "Claim Elite Hunter", "Trigger the elite hunter reward/quest", function() M.eliteHunter() end)
-        UI.button(endGroup, "Elite progress", "Show elite hunter progress", function() M.eliteProgress() end)
-
         UI.section(endGroup, "LEVIATHAN")
         UI.button(endGroup, "Open Leviathan gate", "Open the leviathan gate (if active)", function() M.leviathanGate() end)
+        UI.button(endGroup, "Check Leviathan info", "Query InfoLeviathan status", function() M.leviathanInfo() end)
+
+        local doughGroup = UI.group(page, "Sea3")
+        UI.section(doughGroup, "DOUGH KING / SWEET CHALICE")
+        UI.button(doughGroup, "Craft Sweet Chalice", "SweetChaliceNpc remote", function() M.sweetChalice() end)
+        UI.button(doughGroup, "Check Cake Prince kills", "CakeScientist Check", function() M.cakeKills() end)
     end
 
     Core.register("events", M)
@@ -5180,17 +5718,48 @@ function M.init(Core, UI)
     v.gun = UI.stat(lg, "Gun")
     v.melee = UI.stat(lg, "Melee")
 
+    UI.section(page, "ELITE HUNTER")
+    local eg = UI.statGrid(page)
+    v.eliteStatus = UI.stat(eg, "Status")
+    v.eliteBoss = UI.stat(eg, "Active Boss")
+    v.eliteKilled = UI.stat(eg, "Killed")
+
     v.version.Text = M.VERSION
     v.executor.Text = executorName()
 
     M._running = true
-    local realmMod
-    local lastSeaCheck = 0
+    local realmMod, _commF
+    local lastSeaCheck, lastEliteProg = 0, -10
     local prev = {}
     local function setText(lbl, key, val)
         if prev[key] ~= val then prev[key] = val; lbl.Text = val end
     end
-    Core.schedule("info.poll", 2, function()
+    local function eliteInfo()
+        local ev = Core.modules.events
+        if ev and ev.findElite then
+            local model = ev.findElite()
+            if model then return "SPAWNED", model.Name, true end
+        else
+            for _, name in ipairs({ "Diablo", "Deandre", "Urban" }) do
+                if RS:FindFirstChild(name) then return "SPAWNED", name, true end
+            end
+        end
+        return "Not Spawned", "-", false
+    end
+    local function eliteProgressText()
+        if not (_commF and _commF.Parent) then
+            local r = RS:FindFirstChild("Remotes")
+            _commF = r and r:FindFirstChild("CommF_")
+        end
+        if not _commF then return "-" end
+        local ok, res = pcall(function() return _commF:InvokeServer("EliteHunter", "Progress") end)
+        if not ok or res == nil then return "-" end
+        if type(res) == "number" then return tostring(res) .. " / 30" end
+        local s = tostring(res)
+        local n = s:match("(%d+)")
+        return n and (n .. " / 30") or s
+    end
+    Core.schedule("info.poll", 1, function()
         if not M._running then Core.cancelTask("info.poll"); return end
         local now = os.clock()
         if now - lastSeaCheck >= 5 then
@@ -5215,6 +5784,15 @@ function M.init(Core, UI)
             setText(v.sword, "sword", equipped("Sword"))
             setText(v.gun, "gun", equipped("Gun"))
             setText(v.melee, "melee", equipped("Melee"))
+
+            local eState, eBoss, eOn = eliteInfo()
+            setText(v.eliteStatus, "eliteStatus", eState)
+            v.eliteStatus.TextColor3 = eOn and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(182, 182, 194)
+            setText(v.eliteBoss, "eliteBoss", eBoss)
+            if now - lastEliteProg >= 10 then
+                lastEliteProg = now
+                setText(v.eliteKilled, "eliteKilled", eliteProgressText())
+            end
         end
     end)
 
@@ -5241,17 +5819,19 @@ local UI = genv.__BF_UI or require(script.Parent.ui)
 Core.register("ui", UI)
 UI.build(Core)
 local TABS = {
-    { "Home",      "Account, loadout and script status" },
-    { "Farm",      "Unified auto farm, quests, boss, material, bones, stats" },
-    { "Combat",    "Fast attack, kill aura and auto skills" },
-    { "PvP",       "Player combat, aimbot and auto bounty" },
-    { "Fruits",    "Grab, store, dealer, gacha and awakening" },
-    { "Raid",      "Auto raid and Race V4 trials" },
-    { "Sea Event", "Sea events, elite hunter, leviathan and raid bosses" },
-    { "ESP",       "Player, fruit and chest visuals" },
-    { "Travel",    "Islands, bosses, sea travel and waypoints" },
-    { "Shop",      "Swords, guns, styles, haki and legendary" },
-    { "Settings",  "Mobility, haki, tween, config and logs" },
+    { "Home",       "Account, elite status and script info" },
+    { "Farm",       "Unified auto farm, quests, boss, material, bones, stats" },
+    { "Farm Other", "Elite hunter and special side farms" },
+    { "Combat",     "Fast attack, kill aura and auto skills" },
+    { "PvP",        "Player combat, aimbot and auto bounty" },
+    { "Fruits",     "Grab, store, dealer, gacha and awakening" },
+    { "Raid",       "Auto raid and Race V4 trials" },
+    { "Sea Event",  "Sea events, leviathan and raid bosses" },
+    { "ESP",        "Player, fruit and chest visuals" },
+    { "Travel",     "Islands, bosses, sea travel and waypoints" },
+    { "Items",      "Get special swords, legendary and item quests" },
+    { "Shop",       "Swords, guns, styles, haki and accessories" },
+    { "Settings",   "Mobility, haki, tween, config and logs" },
 }
 for _, t in ipairs(TABS) do UI.addTab(t[1], t[2], t[3]) end
 
@@ -5277,14 +5857,14 @@ Info.init(Core, UI)
 do
     local page = UI.page("Settings")
     UI.section(page, "CONFIG")
-    local nameBox = UI.textbox(page, "Config name...")
+    local nameBox = UI.textbox(page, "Config name...", nil, { noSave = true })
     UI.button(page, "Save config", "Save current settings under this name", function()
         local n = (nameBox.Text ~= "" and nameBox.Text) or "default"
         UI.notify(Core.saveNamedConfig(n) and ("Saved: " .. n) or "Save failed (executor?)")
     end)
     local saved = Core.listConfigs()
     if #saved == 0 then saved = { "(type name above)" } end
-    local dd = UI.dropdown(page, "Saved", "Existing configs (auto-loads last)", saved, function(_) end)
+    local dd = UI.dropdown(page, "Saved", "Existing configs (auto-loads last)", saved, function(_) end, { noSave = true })
     UI.button(page, "Load config", "Load name in box, else selected", function()
         local n = (nameBox.Text ~= "" and nameBox.Text) or dd.Get()
         UI.notify(Core.loadNamedConfig(n) and ("Loaded: " .. n) or "Not found: " .. tostring(n))
@@ -5300,6 +5880,7 @@ end
 
 if Core.loadLastConfig() then Core.info("last config restored") end
 if UI.flushDefaults then UI.flushDefaults() end
+Core._configReady = true
 
 Core.info("all modules loaded")
 return Core

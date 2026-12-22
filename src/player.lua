@@ -157,6 +157,20 @@ function M.init(Core, UI)
 
     UI.section(page, "UTILITY")
     UI.toggle(page, "Anti-AFK", "Prevent the 20-min idle kick (on by default)", true, function(s) M.setAntiAfk(s) end)
+    M.config.team = M.config.team or "Pirates"
+    UI.segmented(page, "Team", { "Pirates", "Marines" }, M.config.team, function(t) M.config.team = t end)
+    UI.button(page, "Join selected team", "Switch team (SetTeam)", function()
+        local r = remotes(); local cf = r and r:FindFirstChild("CommF_")
+        if not cf then UI.notify("Remote missing"); return end
+        local ok = pcall(function() return cf:InvokeServer("SetTeam", M.config.team) end)
+        UI.notify(ok and ("Joined: " .. M.config.team) or "SetTeam failed")
+    end)
+    UI.button(page, "Enable PvP", "Turn PvP on (EnablePvp)", function()
+        local r = remotes(); local cf = r and r:FindFirstChild("CommF_")
+        if not cf then UI.notify("Remote missing"); return end
+        local ok = pcall(function() return cf:InvokeServer("EnablePvp") end)
+        UI.notify(ok and "PvP enabled" or "EnablePvp failed")
+    end)
 
     Core.track(Players.PlayerRemoving:Connect(function(p)
         local e = M._esp[p]

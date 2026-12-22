@@ -224,6 +224,10 @@ function Core.enemyParts(entry)
 end
 
 local CONFIG_FILE = "BF_config.json"
+Core._activeConfig = "default"
+Core._configReady = false
+Core._loadingConfig = false
+Core._saveGen = 0
 function Core.gatherConfig()
     local t = {}
     local ui = Core.modules.ui
@@ -238,9 +242,39 @@ end
 function Core.applyConfig(data)
     local ui = Core.modules.ui
     if not (ui and ui._controls) then return end
+    local prev = Core._loadingConfig
+    Core._loadingConfig = true
+    -- Two-pass deterministic load: restore all value settings (Pass 1) before toggles/actions (Pass 2).
+    local deferred = {}
     for key, v in pairs(data or {}) do
         local c = ui._controls[key]
-        if c then pcall(c.set, v) end
+        if c then
+            if c.kind == "action" then
+                deferred[#deferred + 1] = { c = c, v = v }
+            else
+                pcall(c.set, v)
+            end
+        end
+    end
+    for i = 1, #deferred do
+        local item = deferred[i]
+        pcall(item.c.set, item.v)
+    end
+    Core._loadingConfig = prev
+end
+function Core.queueAutoSave()
+    if not Core._configReady or Core._loadingConfig or not writefile then return end
+    Core._saveGen = (Core._saveGen or 0) + 1
+    local gen = Core._saveGen
+    local name = (Core._activeConfig and Core._activeConfig ~= "") and Core._activeConfig or "default"
+    if task and task.delay then
+        task.delay(0.6, function()
+            if Core._saveGen == gen and Core._configReady then
+                Core.saveNamedConfig(name)
+            end
+        end)
+    else
+        Core.saveNamedConfig(name)
     end
 end
 function Core.saveConfig(file)
@@ -277,6 +311,7 @@ function Core.listConfigs()
 end
 function Core.saveNamedConfig(name)
     if not writefile or not name or name == "" then return false end
+    Core._activeConfig = name
     local ok, s = pcall(function() return HttpService:JSONEncode(Core.gatherConfig()) end)
     if not ok then return false end
     local wok = pcall(writefile, cfgFile(name), s)
@@ -289,6 +324,7 @@ function Core.loadNamedConfig(name)
     if not (pcall(isfile, f) and isfile(f)) then return false end
     local rok, data = pcall(function() return HttpService:JSONDecode(readfile(f)) end)
     if rok and type(data) == "table" then
+        Core._activeConfig = name
         Core.applyConfig(data)
         if writefile then pcall(writefile, LAST_FILE, name) end
         return true
@@ -297,10 +333,12 @@ function Core.loadNamedConfig(name)
 end
 function Core.loadLastConfig()
     if not (isfile and readfile) then return false end
-    if not (pcall(isfile, LAST_FILE) and isfile(LAST_FILE)) then return false end
-    local ok, name = pcall(readfile, LAST_FILE)
-    if ok and name and name ~= "" then return Core.loadNamedConfig(name) end
-    return false
+    if pcall(isfile, LAST_FILE) and isfile(LAST_FILE) then
+        local ok, name = pcall(readfile, LAST_FILE)
+        if ok and name and name ~= "" and Core.loadNamedConfig(name) then return true end
+    end
+    if Core.loadNamedConfig("default") then return true end
+    return Core.loadConfig(CONFIG_FILE)
 end
 
 function Core.unload()
@@ -316,6 +354,7 @@ function Core.unload()
     Core._conns, Core._threads, Core._threadSet, Core._cleanups, Core.modules = {}, {}, {}, {}, {}
     Core._charParts, Core._charPartsInit = {}, false
     Core._enemies, Core._enemiesByModel, Core._enemiesInit, _enemyFolder = {}, {}, false, nil
+    Core._configReady, Core._loadingConfig = false, false
     Core.info("unloaded")
 end
 

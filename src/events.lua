@@ -259,16 +259,222 @@ function M.teleportEvent()
     local ok = pcall(function() return st:InvokeServer("TeleportToEvent") end)
     if M._ui then M._ui.notify(ok and "Teleporting to event..." or "No active event") end
 end
+M.ELITE_NAMES = { "Diablo", "Deandre", "Urban" }
+M.ELITE_SET = { diablo = true, deandre = true, urban = true }
+M._eliteOn = false
+M._eliteQuestActive = false
+M._eliteStopping = false
+
+local function hasEliteQuest()
+    local ok, active = pcall(function()
+        local pg = LP:FindFirstChild("PlayerGui")
+        local main = pg and pg:FindFirstChild("Main")
+        local q = main and main:FindFirstChild("Quest")
+        if not (q and q.Visible) then return false end
+        local cont = q:FindFirstChild("Container")
+        local qTitle = cont and cont:FindFirstChild("QuestTitle")
+        local lbl = qTitle and qTitle:FindFirstChild("Title")
+        local txt = lbl and tostring(lbl.Text):lower() or ""
+        return txt:find("diablo", 1, true) ~= nil
+            or txt:find("deandre", 1, true) ~= nil
+            or txt:find("urban", 1, true) ~= nil
+    end)
+    return ok and active or false
+end
+
+local function abandonEliteQuest()
+    local shouldAbandon = M._eliteQuestActive or hasEliteQuest()
+    M._eliteQuestActive = false
+    if not shouldAbandon then return false end
+    local c = commF()
+    if not c then return false end
+    local ok, res = pcall(function() return c:InvokeServer("AbandonQuest") end)
+    if M._core then M._core.info("AbandonQuest (Elite)", "ok=" .. tostring(ok), tostring(res)) end
+    return ok
+end
+
+local function finishElite(reason, flipToggle)
+    if M._eliteStopping then return end
+    M._eliteStopping = true
+    M._eliteOn = false
+    if M._core then M._core.cancelTask("events.elite") end
+    local tp = M._core and M._core.modules.teleport
+    if tp and tp.cancel then tp.cancel() end
+    abandonEliteQuest()
+    if flipToggle and M._eliteToggle and M._eliteToggle.Get() then
+        M._eliteToggle.Set(false)
+    end
+    if reason and M._ui then M._ui.notify(reason) end
+    M._eliteStopping = false
+end
+
+function M.findElite()
+    if M._core and M._core.getEnemies then
+        local entries = M._core.getEnemies()
+        for i = 1, #entries do
+            local e = entries[i]
+            if M.ELITE_SET[e.nameLower] then
+                local hum, part = M._core.enemyParts(e)
+                if hum and hum.Health > 0 and part then return e.model, part, true end
+            end
+        end
+    else
+        local folder = workspace:FindFirstChild("Enemies")
+        if folder then
+            for _, m in ipairs(folder:GetChildren()) do
+                if M.ELITE_SET[m.Name:lower()] then
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    local part = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                    if hum and hum.Health > 0 and part then return m, part, true end
+                end
+            end
+        end
+    end
+    for _, name in ipairs(M.ELITE_NAMES) do
+        local m = RS:FindFirstChild(name)
+        if m then
+            local part = m:FindFirstChild("HumanoidRootPart") or (m:IsA("Model") and m.PrimaryPart or nil)
+            return m, part, false
+        end
+    end
+    return nil, nil, false
+end
+
+function M.setAutoElite(on)
+    if not M._core then M._eliteOn = on and true or false; return end
+    if not on then
+        if M._eliteOn or M._eliteQuestActive then
+            finishElite("Elite Hunter stopped — quest abandoned", false)
+        else
+            M._eliteOn = false
+            M._core.cancelTask("events.elite")
+        end
+        return
+    end
+    if M._eliteOn then return end
+    local tp0 = M._core.modules.teleport
+    if tp0 and tp0.autoCancel then tp0.autoCancel() end
+    M._eliteOn = true
+    M._eliteQuestActive = false
+
+    local combat0 = M._core.modules.combat
+    if combat0 and combat0.setupHitId then combat0.setupHitId() end
+
+    -- Claim quest once up front if an Elite quest is not already active.
+    if not hasEliteQuest() then
+        local c = commF()
+        if c then
+            local ok = pcall(function() return c:InvokeServer("EliteHunter") end)
+            if ok and hasEliteQuest() then M._eliteQuestActive = true end
+        end
+    else
+        M._eliteQuestActive = true
+    end
+
+    local sawElite = false
+    local missingSince = nil
+    local lastClaim = os.clock()
+    M._core.schedule("events.elite", 0.25, function()
+        if not M._eliteOn then M._core.cancelTask("events.elite"); return end
+        local h = hrp()
+        local tp = M._core.modules.teleport
+        local combat = M._core.modules.combat
+        local farm = M._core.modules.farm
+        if not h then return end
+
+        local target, part, inWorld = M.findElite()
+        if not target then
+            local now = os.clock()
+            if not missingSince then missingSince = now end
+            -- Short grace avoids false aborts during RS -> workspace.Enemies transfer.
+            local grace = sawElite and 1.5 or 2.5
+            if (now - missingSince) >= grace then
+                finishElite(sawElite and "Elite defeated/lost — stopped & abandoned quest" or "No Elite spawned — stopped & abandoned quest", true)
+            end
+            return
+        end
+
+        sawElite = true
+        missingSince = nil
+        if not part then return end
+
+        if not hasEliteQuest() then
+            local now = os.clock()
+            if now - lastClaim >= 3 then
+                lastClaim = now
+                local c = commF()
+                if c then
+                    local ok = pcall(function() return c:InvokeServer("EliteHunter") end)
+                    if ok and hasEliteQuest() then M._eliteQuestActive = true end
+                end
+            end
+        end
+
+        local offsetY = (farm and farm.config and farm.config.heightOffset) or 14
+        local dest = part.Position + Vector3.new(0, offsetY, 0)
+        if tp and (h.Position - dest).Magnitude > 22 then
+            tp.go(dest)
+        end
+        if inWorld and combat and (h.Position - part.Position).Magnitude <= 120 then
+            if farm and farm.equipWeapon then farm.equipWeapon(farm.config.equipType) end
+            combat.attackOnce(target)
+        end
+    end)
+end
+
 function M.eliteHunter()
     local c = commF(); if not c then return end
     local ok, v = pcall(function() return c:InvokeServer("EliteHunter") end)
     if M._core then M._core.info("EliteHunter", "ok=" .. tostring(ok), tostring(v)) end
-    if M._ui then M._ui.notify(ok and "Elite Hunter claimed" or "Elite Hunter error") end
+    if M._ui then M._ui.notify(ok and ("Elite Hunter: " .. tostring(v or "claimed")) or "Elite Hunter error") end
 end
 function M.eliteProgress()
     local c = commF(); if not c then return end
     local ok, v = pcall(function() return c:InvokeServer("EliteHunter", "Progress") end)
     if M._ui then M._ui.notify(ok and ("Elite progress: " .. tostring(v)) or "Elite Hunter error") end
+end
+M._bonesOn = false
+function M.setAutoBones(on)
+    M._bonesOn = on and true or false
+    if not M._core then return end
+    if on then
+        M._core.schedule("events.bones", 2.5, function()
+            local c = commF(); if not c then return end
+            pcall(function() return c:InvokeServer("Bones", "Buy", 1, 1) end)
+        end)
+    else
+        M._core.cancelTask("events.bones")
+    end
+end
+function M.rollBonesOnce()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("Bones", "Buy", 1, 1) end)
+    if M._ui then M._ui.notify(ok and ("Bones roll: " .. tostring(v)) or "Bones error") end
+end
+function M.checkBones()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("Bones", "Check") end)
+    if M._ui then M._ui.notify(ok and ("Bones: " .. tostring(v)) or "Bones error") end
+end
+function M.leviathanInfo()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("InfoLeviathan", "1") end)
+    if M._ui then M._ui.notify(ok and ("Leviathan: " .. tostring(v)) or "Leviathan error") end
+end
+function M.sweetChalice()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("SweetChaliceNpc") end)
+    if M._ui then M._ui.notify(ok and ("Sweet Chalice: " .. tostring(v)) or "Sweet Chalice error") end
+end
+function M.cakeKills()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("CakeScientist", "Check") end)
+    if M._ui then M._ui.notify(ok and ("Cake kills: " .. tostring(v)) or "CakeScientist error") end
+end
+function M.playerHunter()
+    local c = commF(); if not c then return end
+    local ok, v = pcall(function() return c:InvokeServer("PlayerHunter") end)
+    if M._ui then M._ui.notify(ok and ("Player Hunter: " .. tostring(v)) or "Player Hunter error") end
 end
 function M.leviathanGate()
     local c = commF(); if not c then return end
@@ -287,7 +493,13 @@ function M.pullLevers()
 end
 
 function M.stop()
-    M._raidOn, M._raidClearInit = false, false
+    M._raidOn, M._raidClearInit, M._bonesOn = false, false, false
+    if M._core then M._core.cancelTask("events.bones") end
+    if M._eliteOn or M._eliteQuestActive then
+        finishElite(nil, false)
+    elseif M._core then
+        M._core.cancelTask("events.elite")
+    end
     local combat = M._core and M._core.modules.combat
     if combat then combat.setAura(false) end
     setClearing(false)
@@ -321,6 +533,22 @@ function M.init(Core, UI)
         function M._status(t) if M._statusLbl then M._statusLbl.Text = t end end
     end
 
+    local otherPage = UI.page("Farm Other")
+    if otherPage then
+        UI.section(otherPage, "ELITE HUNTER")
+        M._eliteToggle = UI.toggle(otherPage, "Auto Elite Hunter", "Get quest & kill Elite; auto-stop tween & abandon quest when done/lost", false, function(s) M.setAutoElite(s) end)
+        UI.button(otherPage, "Claim Elite Hunter", "Trigger the elite hunter reward/quest", function() M.eliteHunter() end)
+        UI.button(otherPage, "Elite progress", "Show elite hunter progress (30 = Yama)", function() M.eliteProgress() end)
+
+        UI.section(otherPage, "BONES & GACHA")
+        UI.toggle(otherPage, "Auto Roll Bones", "Roll Death King gacha every 2.5s", false, function(s) M.setAutoBones(s) end)
+        UI.button(otherPage, "Roll Bones Once", "Bones Buy (1, 1)", function() M.rollBonesOnce() end)
+        UI.button(otherPage, "Check Bones", "Bones Check", function() M.checkBones() end)
+
+        UI.section(otherPage, "PLAYER HUNTER")
+        UI.button(otherPage, "Take Player Hunter Quest", "Request target from PlayerHunter NPC", function() M.playerHunter() end)
+    end
+
     local page = UI.page("Sea Event")
     if page then
         UI.section(page, "SEA EVENTS")
@@ -329,12 +557,14 @@ function M.init(Core, UI)
         UI.button(page, "Server hop", "Rejoin the game (find another server)", function() M.serverHop() end)
 
         local endGroup = UI.group(page, "Sea2,Sea3")
-        UI.section(endGroup, "ELITE HUNTER")
-        UI.button(endGroup, "Claim Elite Hunter", "Trigger the elite hunter reward/quest", function() M.eliteHunter() end)
-        UI.button(endGroup, "Elite progress", "Show elite hunter progress", function() M.eliteProgress() end)
-
         UI.section(endGroup, "LEVIATHAN")
         UI.button(endGroup, "Open Leviathan gate", "Open the leviathan gate (if active)", function() M.leviathanGate() end)
+        UI.button(endGroup, "Check Leviathan info", "Query InfoLeviathan status", function() M.leviathanInfo() end)
+
+        local doughGroup = UI.group(page, "Sea3")
+        UI.section(doughGroup, "DOUGH KING / SWEET CHALICE")
+        UI.button(doughGroup, "Craft Sweet Chalice", "SweetChaliceNpc remote", function() M.sweetChalice() end)
+        UI.button(doughGroup, "Check Cake Prince kills", "CakeScientist Check", function() M.cakeKills() end)
     end
 
     Core.register("events", M)

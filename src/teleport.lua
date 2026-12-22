@@ -249,6 +249,39 @@ function M.setAutoSecondSea(on)
 end
 
 M.thirdSea = { level = 1500 }
+function M.travelMain()
+    local c = commF()
+    if not c then if M._ui then M._ui.notify("Remote missing") end return end
+    local ok, res = pcall(function() return c:InvokeServer("TravelMain") end)
+    if M._core then M._core.info("TravelMain", "ok=" .. tostring(ok), tostring(res)) end
+    if M._ui then M._ui.notify(ok and "Traveling to First Sea..." or "TravelMain failed") end
+end
+function M.portal(pos)
+    local c = commF()
+    if not c then if M._ui then M._ui.notify("Remote missing") end return false end
+    M.autoCancel()
+    local ok, res = pcall(function() return c:InvokeServer("requestEntrance", pos) end)
+    if M._core then M._core.info("requestEntrance", tostring(pos), "ok=" .. tostring(ok), tostring(res)) end
+    return ok
+end
+M.portals = {
+    Sea1 = {
+        { "Sky Island 2", Vector3.new(-4607.82275, 872.54248, -1667.55688) },
+        { "Upper Skylands", Vector3.new(-7894.61768, 5547.14160, -380.29120) },
+        { "Underwater City", Vector3.new(61163.85156, 11.67969, 1819.78418) },
+    },
+    Sea2 = {
+        { "Cursed Ship", Vector3.new(923.21252, 126.97601, 32852.83203) },
+        { "Flaming (Inside)", Vector3.new(2285, 15, 905) },
+        { "Flaming (Outside)", Vector3.new(-6508.55811, 5000.03500, -132.83954) },
+    },
+    Sea3 = {
+        { "Castle on the Sea", Vector3.new(-5097.93164, 316.44702, -3142.66602) },
+        { "Floating Mansion", Vector3.new(-12471.16992, 374.94025, -7551.67773) },
+        { "Hydra Arena", Vector3.new(5661.53223, 1013.09076, -334.96500) },
+        { "Temple of Time", Vector3.new(28310.0234, 14895.1123, 109.45674) },
+    },
+}
 function M.setAutoThirdSea(on)
     M.autoCancel()
     M._sea3On = on
@@ -325,7 +358,7 @@ function M.init(Core, UI)
     goList("Sea3", "ISLANDS", "Island 3", "Fly to an island", M.islands3)
     goList("Sea3", "BOSSES", "Boss 3", "Fly to a boss", M.bosses3)
 
-    local seaGroup = UI.group(page, "Sea1,Sea2")
+    local seaGroup = UI.group(page, "Sea1,Sea2,Sea3")
     UI.section(seaGroup, "SEA TRAVEL")
     M._seaToggle = UI.toggle(seaGroup, "Auto Second Sea",
         "Fly to the Experienced Captain and sail to Sea 2 (requires Lv 700)", false,
@@ -336,11 +369,25 @@ function M.init(Core, UI)
     M._sea3Toggle = UI.toggle(seaGroup, "Auto Third Sea",
         "Sail from Sea 2 to Sea 3 via Mr. Captain (requires Lv 1500)", false,
         function(s) M.setAutoThirdSea(s) end)
+    UI.button(seaGroup, "Go to First Sea", "Return to Sea 1 (TravelMain)", function() M.travelMain() end)
+
+    for _, sea in ipairs({ "Sea1", "Sea2", "Sea3" }) do
+        local list = M.portals[sea]
+        if list and #list > 0 then
+            local pg = UI.group(page, sea)
+            UI.section(pg, "INSTANT PORTALS")
+            for _, p in ipairs(list) do
+                UI.button(pg, p[1], "Instant portal teleport", function()
+                    UI.notify(M.portal(p[2]) and ("Portal: " .. p[1]) or "Portal failed")
+                end)
+            end
+        end
+    end
 
     UI.section(page, "WAYPOINTS")
     local function addBtn(w) UI.button(page, "Go: " .. w.name, "Saved waypoint", function() M.go(w.pos) end) end
     for _, w in ipairs(M.waypoints) do addBtn(w) end
-    local nameBox = UI.textbox(page, "New waypoint name...")
+    local nameBox = UI.textbox(page, "New waypoint name...", nil, { noSave = true })
     UI.button(page, "Save current position", "Store your position as a waypoint", function()
         local hrp = M.hrp()
         if not hrp then UI.notify("No character"); return end
