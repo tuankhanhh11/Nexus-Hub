@@ -5,8 +5,12 @@ local GuiService = game:GetService("GuiService")
 local TweenService = game:GetService("TweenService")
 
 local UI = {}
-UI.LOGO_ASSET = "rbxassetid://98912906638251" -- Main HUD logo (Image ID)
-UI.TOGGLE_LOGO_ASSET = "rbxassetid://71832892773498" -- Floating toggle button logo (Image ID)
+UI.LOGO_URL = "https://raw.githubusercontent.com/tuankhanhh11/Nexus-Hub/main/assets/logo-hud.png"
+UI.LOGO_FILE = "NexusHub_logo_hud_v1.png"
+UI.LOGO_ASSET = "" -- Optional fallback Roblox asset ID
+UI.TOGGLE_LOGO_URL = "https://raw.githubusercontent.com/tuankhanhh11/Nexus-Hub/main/assets/logo-toggle.png"
+UI.TOGGLE_LOGO_FILE = "NexusHub_logo_toggle_v1.png"
+UI.TOGGLE_LOGO_ASSET = "" -- Optional fallback Roblox asset ID
 UI.tabs = {}
 UI._tabOrder = {}
 UI._current = nil
@@ -115,40 +119,73 @@ local function stroke(o, color, thickness, transparency)
     }, o)
 end
 
--- Brand mark: uses assetId when provided, else a clean stylized "N" fallback
-local function buildLogoMark(parent, size, pos, color, assetId, zIndex, cornerRadius)
-    local z = zIndex or 5
-    if assetId and assetId ~= "" then
-        local img = new("ImageLabel", {
-            Image = assetId, ImageColor3 = Color3.new(1, 1, 1),
-            ScaleType = Enum.ScaleType.Fit, BackgroundTransparency = 1,
-            Size = UDim2.fromOffset(size, size), Position = pos, ZIndex = z,
-        }, parent)
-        if cornerRadius and cornerRadius > 0 then corner(img, cornerRadius) end
-        return { { obj = img, prop = "ImageColor3", isLogo = true } }
+-- Brand mark: draws stylized "N" immediately, then swaps in custom PNG via getcustomasset (cached locally)
+-- or optional Roblox assetId so logos load reliably across games without Roblox 403/moderation blanks.
+local _getAsset = getcustomasset or getsynasset
+local function loadCustomImage(url, fileName, fallbackAsset, cb)
+    if _getAsset and isfile and writefile and fileName and fileName ~= "" then
+        local okHas, exists = pcall(isfile, fileName)
+        if okHas and exists then
+            local okUri, uri = pcall(_getAsset, fileName)
+            if okUri and uri and uri ~= "" then cb(uri); return end
+        end
+        if url and url ~= "" and game.HttpGet then
+            task.spawn(function()
+                local okGet, bytes = pcall(function() return game:HttpGet(url) end)
+                if okGet and type(bytes) == "string" and #bytes > 128 and bytes:sub(2, 4) == "PNG" then
+                    if pcall(writefile, fileName, bytes) then
+                        local okUri, uri = pcall(_getAsset, fileName)
+                        if okUri and uri and uri ~= "" then cb(uri); return end
+                    end
+                end
+                if fallbackAsset and fallbackAsset ~= "" then cb(fallbackAsset) end
+            end)
+            return
+        end
     end
+    if fallbackAsset and fallbackAsset ~= "" then cb(fallbackAsset) end
+end
+
+local function buildLogoMark(parent, w, h, pos, color, opts)
+    opts = opts or {}
+    local z = opts.zIndex or 5
+    local fbSize = math.min(w, h)
     local wrap = new("Frame", {
-        Size = UDim2.fromOffset(size, size), Position = pos,
+        Size = UDim2.fromOffset(fbSize, fbSize),
+        Position = UDim2.new(pos.X.Scale, pos.X.Offset + math.floor((w - fbSize) * 0.5), pos.Y.Scale, pos.Y.Offset + math.floor((h - fbSize) * 0.5)),
         BackgroundTransparency = 1, ZIndex = z,
     }, parent)
-    local t = math.max(2, math.floor(size * 0.22))
+    local t = math.max(2, math.floor(fbSize * 0.22))
     local left = new("Frame", {
-        Size = UDim2.fromOffset(t, size - 2), Position = UDim2.fromOffset(2, 1),
+        Size = UDim2.fromOffset(t, fbSize - 2), Position = UDim2.fromOffset(2, 1),
         BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 14, ZIndex = z,
     }, wrap); corner(left, 2)
     local diag = new("Frame", {
-        Size = UDim2.fromOffset(t, size), Position = UDim2.fromOffset(math.floor((size - t) * 0.5), 0),
+        Size = UDim2.fromOffset(t, fbSize), Position = UDim2.fromOffset(math.floor((fbSize - t) * 0.5), 0),
         BackgroundColor3 = color, BorderSizePixel = 0, Rotation = -26, ZIndex = z,
     }, wrap); corner(diag, 2)
     local right = new("Frame", {
-        Size = UDim2.fromOffset(t, size - 2), Position = UDim2.fromOffset(size - t - 2, 1),
+        Size = UDim2.fromOffset(t, fbSize - 2), Position = UDim2.fromOffset(fbSize - t - 2, 1),
         BackgroundColor3 = color, BorderSizePixel = 0, Rotation = 14, ZIndex = z,
     }, wrap); corner(right, 2)
-    return {
+    local parts = {
         { obj = left, prop = "BackgroundColor3" },
         { obj = diag, prop = "BackgroundColor3" },
         { obj = right, prop = "BackgroundColor3" },
     }
+    local alive = true
+    loadCustomImage(opts.url, opts.file, opts.asset, function(uri)
+        if not (alive and parent and parent.Parent) then return end
+        local img = new("ImageLabel", {
+            Image = uri, ImageColor3 = Color3.new(1, 1, 1),
+            ScaleType = Enum.ScaleType.Fit, BackgroundTransparency = 1,
+            Size = UDim2.fromOffset(w, h), Position = pos, ZIndex = z,
+        }, parent)
+        if opts.cornerRadius and opts.cornerRadius > 0 then corner(img, opts.cornerRadius) end
+        wrap.Visible = false
+        if opts.onLoaded then opts.onLoaded(img) end
+    end)
+    return parts
 end
 
 -- Crisp pure-primitive icons for sidebar tabs (no external image or inconsistent Unicode glyphs)
@@ -358,18 +395,20 @@ function UI.build(Core)
     }, gui)
     corner(fab, 13)
     local fabStroke = stroke(fab, C.border, 1.5, 0.05)
-    local hasFabLogo = UI.TOGGLE_LOGO_ASSET and UI.TOGGLE_LOGO_ASSET ~= ""
-    local fabLogo = buildLogoMark(
-        fab,
-        hasFabLogo and 32 or 20,
-        hasFabLogo and UDim2.fromOffset(6, 6) or UDim2.fromOffset(12, 12),
-        C.accent,
-        UI.TOGGLE_LOGO_ASSET,
-        31,
-        hasFabLogo and 8 or 0
-    )
+    local fabImg
+    local fabLogo = buildLogoMark(fab, FAB_SIZE, FAB_SIZE, UDim2.fromOffset(0, 0), C.accent, {
+        url = UI.TOGGLE_LOGO_URL,
+        file = UI.TOGGLE_LOGO_FILE,
+        asset = UI.TOGGLE_LOGO_ASSET,
+        zIndex = 31,
+        onLoaded = function(img)
+            fabImg = img
+            fab.BackgroundTransparency = 1
+            fabStroke.Transparency = 1
+        end,
+    })
     local fabDot = new("Frame", {
-        Size = UDim2.fromOffset(7, 7), Position = UDim2.new(1, -10, 0, 4),
+        Size = UDim2.fromOffset(7, 7), Position = UDim2.new(1, -9, 0, 3),
         BackgroundColor3 = C.dim, BorderSizePixel = 0, ZIndex = 32,
     }, fab)
     corner(fabDot, 4)
@@ -440,12 +479,17 @@ function UI.build(Core)
     local function setMenuVisible(on)
         if not on then cancelActiveGestures() end
         root.Visible = on
-        tw(fabStroke, TI_FAST, { Color = on and C.accent or C.border })
         tw(fabDot, TI_FAST, { BackgroundColor3 = on and C.emerald or C.dim })
-        tw(fab, TI_FAST, { BackgroundTransparency = on and 0 or 0.1 })
-        for i = 1, #fabLogo do
-            local part = fabLogo[i]
-            if not part.isLogo then tw(part.obj, TI_FAST, { [part.prop] = on and C.accent or C.sub }) end
+        if fabImg then
+            fab.BackgroundTransparency = 1
+            fabStroke.Transparency = 1
+        else
+            tw(fabStroke, TI_FAST, { Color = on and C.accent or C.border })
+            tw(fab, TI_FAST, { BackgroundTransparency = on and 0 or 0.1 })
+            for i = 1, #fabLogo do
+                local part = fabLogo[i]
+                tw(part.obj, TI_FAST, { [part.prop] = on and C.accent or C.sub })
+            end
         end
         if on then root.Position = clampRootPos(root.Position) end
     end
@@ -491,26 +535,22 @@ function UI.build(Core)
         BackgroundColor3 = C.divider, BorderSizePixel = 0, ZIndex = 4,
     }, header)
 
-    -- Brand mark + clean "Nexus Hub" split color title
-    local hasHudLogo = UI.LOGO_ASSET and UI.LOGO_ASSET ~= ""
-    buildLogoMark(
-        header,
-        hasHudLogo and 26 or 22,
-        hasHudLogo and UDim2.new(0, 12, 0.5, -13) or UDim2.new(0, 14, 0.5, -11),
-        C.accent,
-        UI.LOGO_ASSET,
-        5,
-        hasHudLogo and 5 or 0
-    )
+    -- Brand mark + clean "Nexus Hub" split color title (logo-hud.png ratio 160:114 ≈ 32:23)
+    buildLogoMark(header, 32, 23, UDim2.new(0, 10, 0.5, -11), C.accent, {
+        url = UI.LOGO_URL,
+        file = UI.LOGO_FILE,
+        asset = UI.LOGO_ASSET,
+        zIndex = 5,
+    })
     new("TextLabel", {
         Text = "Nexus", Font = Enum.Font.GothamBlack, TextSize = 16, TextColor3 = C.text,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
-        Size = UDim2.fromOffset(52, HEAD_H), Position = UDim2.fromOffset(44, 0), ZIndex = 4,
+        Size = UDim2.fromOffset(52, HEAD_H), Position = UDim2.fromOffset(47, 0), ZIndex = 4,
     }, header)
     new("TextLabel", {
         Text = "Hub", Font = Enum.Font.GothamBlack, TextSize = 16, TextColor3 = C.accent,
         TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
-        Size = UDim2.fromOffset(40, HEAD_H), Position = UDim2.fromOffset(96, 0), ZIndex = 4,
+        Size = UDim2.fromOffset(40, HEAD_H), Position = UDim2.fromOffset(99, 0), ZIndex = 4,
     }, header)
 
     -- Status indicator placed neatly on the far right before window buttons (hidden when IDLE for a cleaner header)
@@ -623,7 +663,11 @@ function UI.build(Core)
             originX = fab.Position.X.Offset,
             originY = fab.Position.Y.Offset,
         }
-        tw(fab, TI_FAST, { BackgroundColor3 = C.card })
+        if fabImg then
+            tw(fabImg, TI_FAST, { ImageColor3 = Color3.fromRGB(210, 210, 210) })
+        else
+            tw(fab, TI_FAST, { BackgroundColor3 = C.card })
+        end
     end))
     Core.track(UIS.InputChanged:Connect(function(i)
         local isMove = (i.UserInputType == Enum.UserInputType.MouseMovement)
@@ -687,7 +731,11 @@ function UI.build(Core)
         if fd and inputMatches(fd, i, true) then
             local wasTap = not fd.moved
             UI._draggingFab = nil
-            tw(fab, TI_FAST, { BackgroundColor3 = C.bg })
+            if fabImg then
+                tw(fabImg, TI_FAST, { ImageColor3 = Color3.new(1, 1, 1) })
+            else
+                tw(fab, TI_FAST, { BackgroundColor3 = C.bg })
+            end
             if wasTap then setMenuVisible(not root.Visible) end
         end
 
